@@ -2712,10 +2712,6 @@ static void sdma_remove(struct platform_device *pdev)
 
 	devm_free_irq(&pdev->dev, sdma->irq, sdma);
 	dma_async_device_unregister(&sdma->dma_device);
-	kfree(sdma->script_addrs);
-	kfree(sdma->fw_data);
-	clk_unprepare(sdma->clk_ahb);
-	clk_unprepare(sdma->clk_ipg);
 	/* Kill the tasklet */
 	for (i = 0; i < MAX_DMA_CHANNELS; i++) {
 		struct sdma_channel *sdmac = &sdma->channel[i];
@@ -2729,6 +2725,11 @@ static void sdma_remove(struct platform_device *pdev)
 	} else {
 		sdma_runtime_suspend(&pdev->dev);
 	}
+
+	kfree(sdma->script_addrs);
+	kfree(sdma->fw_data);
+	clk_unprepare(sdma->clk_ahb);
+	clk_unprepare(sdma->clk_ipg);
 
 	platform_set_drvdata(pdev, NULL);
 }
