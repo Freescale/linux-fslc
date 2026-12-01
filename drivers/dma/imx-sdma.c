@@ -905,7 +905,6 @@ static int sdma_load_script(struct sdma_engine *sdma)
 
 	addr = (void *)header + header->script_addrs_start;
 	ram_code = (void *)header + header->ram_code_start;
-	sdma->ram_code_start = header->ram_code_start;
 
 	buf_virt = dma_alloc_coherent(sdma->dev, header->ram_code_size,
 				      &buf_phys, GFP_KERNEL);
@@ -926,10 +925,18 @@ static int sdma_load_script(struct sdma_engine *sdma)
 
 	spin_unlock_irqrestore(&sdma->channel_0_lock, flags);
 
+	/*
+	 * If channel 0 did not finish, it can still read the buffer, so do
+	 * not free it, and do not use the RAM scripts.
+	 */
+	if (ret)
+		return ret;
+
 	dma_free_coherent(sdma->dev, header->ram_code_size, buf_virt, buf_phys);
 
 	sdma_add_scripts(sdma, addr);
 
+	sdma->ram_code_start = addr->ram_code_start_addr;
 	sdma->fw_loaded = true;
 
 	dev_info_once(sdma->dev, "loaded firmware %d.%d\n",
