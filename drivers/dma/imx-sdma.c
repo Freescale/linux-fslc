@@ -1731,7 +1731,7 @@ static int sdma_runtime_resume(struct device *dev)
 
 	ret = sdma_request_channel0(sdma);
 	if (ret)
-		return ret;
+		goto disable_clk_ahb;
 
 	sdma_config_ownership(&sdma->channel[0], false, true, false);
 
@@ -1757,6 +1757,8 @@ static int sdma_runtime_resume(struct device *dev)
 
 	return 0;
 
+disable_clk_ahb:
+	clk_disable(sdma->clk_ahb);
 disable_clk_ipg:
 	clk_disable(sdma->clk_ipg);
 	dev_err(sdma->dev, "initialisation failed with %d\n", ret);
