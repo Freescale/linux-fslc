@@ -732,6 +732,9 @@ MODULE_DEVICE_TABLE(of, sdma_dt_ids);
 #define SDMA_H_CONFIG_ACR	BIT(4)  /* indicates if AHB freq /core freq = 2 or 1 */
 #define SDMA_H_CONFIG_CSM	(3)       /* indicates which context switch mode is selected*/
 
+/* Size of the SDMA ROM, in program memory words */
+#define SDMA_ROM_SIZE		4096
+
 static int sdma_clk_enable(struct sdma_engine *sdma)
 {
 	int ret = 0;
@@ -1168,6 +1171,7 @@ static int sdma_get_pc(struct sdma_channel *sdmac,
 		enum sdma_peripheral_type peripheral_type)
 {
 	struct sdma_engine *sdma = sdmac->sdma;
+	unsigned int ram_code_start;
 	int per_2_emi = 0, emi_2_per = 0;
 	/*
 	 * These are needed once we start to support transfers between
@@ -1287,11 +1291,15 @@ static int sdma_get_pc(struct sdma_channel *sdmac,
 	sdmac->device_to_device = per_2_per;
 	sdmac->pc_to_pc = emi_2_emi;
 
-	if (sdma->ram_code_start &&
-	   ((sdmac->pc_from_device >= sdma->ram_code_start) ||
-	   (sdmac->pc_to_device >= sdma->ram_code_start) ||
-	   (sdmac->device_to_device >= sdma->ram_code_start ||
-	   (sdmac->pc_to_pc >= sdma->ram_code_start))))
+	/*
+	 * Before the firmware is loaded, ram_code_start is not known. The ROM
+	 * has 4K words, so an address after it is in RAM.
+	 */
+	ram_code_start = sdma->ram_code_start ?: SDMA_ROM_SIZE;
+	if (sdmac->pc_from_device >= ram_code_start ||
+	    sdmac->pc_to_device >= ram_code_start ||
+	    sdmac->device_to_device >= ram_code_start ||
+	    sdmac->pc_to_pc >= ram_code_start)
 		sdmac->is_ram_script = true;
 
 	return 0;
