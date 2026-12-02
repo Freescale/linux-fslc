@@ -732,6 +732,9 @@ MODULE_DEVICE_TABLE(of, sdma_dt_ids);
 #define SDMA_H_CONFIG_ACR	BIT(4)  /* indicates if AHB freq /core freq = 2 or 1 */
 #define SDMA_H_CONFIG_CSM	(3)       /* indicates which context switch mode is selected*/
 
+/* Size of the SDMA ROM, in program memory words */
+#define SDMA_ROM_SIZE		4096
+
 static int sdma_clk_enable(struct sdma_engine *sdma)
 {
 	int ret = 0;
@@ -905,7 +908,6 @@ static int sdma_load_script(struct sdma_engine *sdma)
 
 	addr = (void *)header + header->script_addrs_start;
 	ram_code = (void *)header + header->ram_code_start;
-	sdma->ram_code_start = header->ram_code_start;
 
 	buf_virt = dma_alloc_coherent(sdma->dev, header->ram_code_size,
 				      &buf_phys, GFP_KERNEL);
@@ -926,10 +928,18 @@ static int sdma_load_script(struct sdma_engine *sdma)
 
 	spin_unlock_irqrestore(&sdma->channel_0_lock, flags);
 
+	/*
+	 * If channel 0 did not finish, it can still read the buffer, so do
+	 * not free it, and do not use the RAM scripts.
+	 */
+	if (ret)
+		return ret;
+
 	dma_free_coherent(sdma->dev, header->ram_code_size, buf_virt, buf_phys);
 
 	sdma_add_scripts(sdma, addr);
 
+	sdma->ram_code_start = addr->ram_code_start_addr;
 	sdma->fw_loaded = true;
 
 	dev_info_once(sdma->dev, "loaded firmware %d.%d\n",
@@ -1161,6 +1171,7 @@ static int sdma_get_pc(struct sdma_channel *sdmac,
 		enum sdma_peripheral_type peripheral_type)
 {
 	struct sdma_engine *sdma = sdmac->sdma;
+	unsigned int ram_code_start;
 	int per_2_emi = 0, emi_2_per = 0;
 	/*
 	 * These are needed once we start to support transfers between
@@ -1280,11 +1291,15 @@ static int sdma_get_pc(struct sdma_channel *sdmac,
 	sdmac->device_to_device = per_2_per;
 	sdmac->pc_to_pc = emi_2_emi;
 
-	if (sdma->ram_code_start &&
-	   ((sdmac->pc_from_device >= sdma->ram_code_start) ||
-	   (sdmac->pc_to_device >= sdma->ram_code_start) ||
-	   (sdmac->device_to_device >= sdma->ram_code_start ||
-	   (sdmac->pc_to_pc >= sdma->ram_code_start))))
+	/*
+	 * Before the firmware is loaded, ram_code_start is not known. The ROM
+	 * has 4K words, so an address after it is in RAM.
+	 */
+	ram_code_start = sdma->ram_code_start ?: SDMA_ROM_SIZE;
+	if (sdmac->pc_from_device >= ram_code_start ||
+	    sdmac->pc_to_device >= ram_code_start ||
+	    sdmac->device_to_device >= ram_code_start ||
+	    sdmac->pc_to_pc >= ram_code_start)
 		sdmac->is_ram_script = true;
 
 	return 0;
@@ -1697,7 +1712,7 @@ static int sdma_runtime_resume(struct device *dev)
 	/* Do nothing at HW level if audiomix which shared with audio driver
 	 * not off indeed.
 	 */
-	if (readl_relaxed(sdma->regs + SDMA_H_C0PTR)) {
+	if (sdma->drvdata->pm_runtime && readl_relaxed(sdma->regs + SDMA_H_C0PTR)) {
 		if (sdma->iram_pool)
 			sdma->bd0 = gen_pool_dma_alloc(sdma->iram_pool,
 					sizeof(struct sdma_buffer_descriptor),
@@ -1731,7 +1746,7 @@ static int sdma_runtime_resume(struct device *dev)
 
 	ret = sdma_request_channel0(sdma);
 	if (ret)
-		return ret;
+		goto disable_clk_ahb;
 
 	sdma_config_ownership(&sdma->channel[0], false, true, false);
 
@@ -1757,6 +1772,8 @@ static int sdma_runtime_resume(struct device *dev)
 
 	return 0;
 
+disable_clk_ahb:
+	clk_disable(sdma->clk_ahb);
 disable_clk_ipg:
 	clk_disable(sdma->clk_ipg);
 	dev_err(sdma->dev, "initialisation failed with %d\n", ret);
@@ -1818,8 +1835,8 @@ static void sdma_free_chan_resources(struct dma_chan *chan)
 	struct sdma_channel *sdmac = to_sdma_chan(chan);
 
 	/*
-	 * Per fw_data is null which means firmware not loaded and sdma
-	 * not initialized, directly return. This happens in below case:
+	 * If fw_data is NULL and is_on is false, sdma is not initialized,
+	 * so return directly. This happens in below case:
 	 *
 	 * -- driver request dma chan in probe phase, after that driver
 	 *    fall into -EPROBE_DEFER and free channel again without
@@ -1828,7 +1845,7 @@ static void sdma_free_chan_resources(struct dma_chan *chan)
 	 *    pm_runtime is false.
 	 *
 	 */
-	if (unlikely(!sdmac->sdma->fw_data))
+	if (unlikely(!sdmac->sdma->fw_data && !sdmac->sdma->is_on))
 		return;
 
 	if (sdma_clk_enable(sdmac->sdma))
@@ -2342,8 +2359,9 @@ static void sdma_load_firmware(const struct firmware *fw, void *context)
 
 		memcpy(sdma->fw_data, fw->data, fw->size);
 
-		if (!sdma->drvdata->pm_runtime)
-			sdma_runtime_resume(sdma->dev);
+		/* Without runtime PM, the engine runs since probe. */
+		if (!sdma->drvdata->pm_runtime && sdma_load_script(sdma))
+			dev_warn(sdma->dev, "failed to load script.\n");
 	}
 
 err_firmware:
@@ -2630,10 +2648,21 @@ static int sdma_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, sdma);
 
+	/*
+	 * Without runtime PM, nothing else starts the engine. Start it now,
+	 * so that channels with ROM scripts work before the RAM scripts are
+	 * loaded.
+	 */
+	if (!sdma->drvdata->pm_runtime) {
+		ret = sdma_runtime_resume(&pdev->dev);
+		if (ret)
+			goto err_init;
+	}
+
 	ret = dma_async_device_register(&sdma->dma_device);
 	if (ret) {
 		dev_err(&pdev->dev, "unable to register\n");
-		goto err_init;
+		goto err_engine;
 	}
 
 	if (np) {
@@ -2679,6 +2708,9 @@ static int sdma_probe(struct platform_device *pdev)
 
 err_register:
 	dma_async_device_unregister(&sdma->dma_device);
+err_engine:
+	if (!sdma->drvdata->pm_runtime)
+		sdma_runtime_suspend(&pdev->dev);
 err_init:
 	kfree(sdma->script_addrs);
 err_irq:
@@ -2695,10 +2727,6 @@ static void sdma_remove(struct platform_device *pdev)
 
 	devm_free_irq(&pdev->dev, sdma->irq, sdma);
 	dma_async_device_unregister(&sdma->dma_device);
-	kfree(sdma->script_addrs);
-	kfree(sdma->fw_data);
-	clk_unprepare(sdma->clk_ahb);
-	clk_unprepare(sdma->clk_ipg);
 	/* Kill the tasklet */
 	for (i = 0; i < MAX_DMA_CHANNELS; i++) {
 		struct sdma_channel *sdmac = &sdma->channel[i];
@@ -2712,6 +2740,11 @@ static void sdma_remove(struct platform_device *pdev)
 	} else {
 		sdma_runtime_suspend(&pdev->dev);
 	}
+
+	kfree(sdma->script_addrs);
+	kfree(sdma->fw_data);
+	clk_unprepare(sdma->clk_ahb);
+	clk_unprepare(sdma->clk_ipg);
 
 	platform_set_drvdata(pdev, NULL);
 }
@@ -2808,7 +2841,7 @@ static int sdma_resume(struct device *dev)
 	/* prepare priority for channel0 to start */
 	sdma_set_channel_priority(&sdma->channel[0], MXC_SDMA_MAX_PRIORITY);
 
-	if (sdma_load_script(sdma))
+	if (sdma->fw_data && sdma_load_script(sdma))
 		dev_warn(sdma->dev, "failed to load firmware.\n");
 
 	ret = sdma_save_restore_context(sdma, false);
