@@ -541,7 +541,6 @@ void rpcrdma_sendctx_unmap(struct rpcrdma_sendctx *sc)
 	struct rpcrdma_req *req = sc->sc_req;
 
 	rpcrdma_sendctx_dma_unmap(sc);
-	req->rl_sendctx = NULL;
 	sc->sc_req = NULL;
 	req->rl_sendctx = NULL;
 	rpcrdma_req_put(req);
@@ -1510,6 +1509,7 @@ out_badheader:
  *     by I3.  The matching ib_dma_unmap_sg() for every MR has run on the
  *     same CPU thread that calls rpcrdma_complete_rqst().
  */
+
 /**
  * rpcrdma_reply_handler - Process received RPC/RDMA messages
  * @rep: Incoming rpcrdma_rep object to process
@@ -1567,7 +1567,6 @@ void rpcrdma_reply_handler(struct rpcrdma_rep *rep)
 		goto out_norqst;
 	xprt_pin_rqst(rqst);
 	spin_unlock(&xprt->queue_lock);
-
 
 	if (buf->rb_credits != credits)
 		rpcrdma_update_cwnd(r_xprt, credits);

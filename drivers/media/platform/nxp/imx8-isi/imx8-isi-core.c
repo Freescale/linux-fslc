@@ -547,8 +547,7 @@ static int mxc_isi_probe(struct platform_device *pdev)
 
 	ret = mxc_isi_crossbar_init(isi);
 	if (ret) {
-		ret = dev_err_probe(dev, ret,
-				    "Failed to initialize crossbar\n");
+		dev_err_probe(dev, ret, "Failed to initialize crossbar\n");
 		goto err_pm;
 	}
 

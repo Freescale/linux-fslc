@@ -285,6 +285,12 @@ dtb-$(CONFIG_ARCH_MXC) += imx8mp-evk.dtb imx8mp-evk-rm67191.dtb imx8mp-evk-it626
 			  imx8mp-evk-sof-wm8960.dtb imx8mp-evk-sof-pdm.dtb  imx8mp-evk-sof-cm7-wm8960.dtb \
 			  imx8mp-evk-os08a20-ov5640.dtb imx8mp-evk-os08a20.dtb \
 			  imx8mp-evk-dual-os08a20.dtb \
+			  imx8mp-evk-ov5640-upstream-isi.dtb \
+			  imx8mp-evk-ov5640-upstream-rkisp1.dtb \
+			  imx8mp-evk-os08a20-upstream-isi.dtb \
+			  imx8mp-evk-os08a20-upstream-rkisp1.dtb \
+			  imx8mp-evk-ox05b1s-upstream-isi.dtb \
+			  imx8mp-evk-ox05b1s-upstream-rkisp1.dtb \
 			  imx8mp-evk-iqaudio-dacplus.dtb imx8mp-evk-iqaudio-dacpro.dtb imx8mp-evk-hifiberry-dacplus.dtb \
 			  imx8mp-evk-hifiberry-dac2.dtb imx8mp-evk-hifiberry-dacplusadc.dtb \
 			  imx8mp-evk-rm67199.dtb  imx8mp-evk-rm692c9.dtb \
@@ -1461,13 +1467,29 @@ imx952-evk-it6263-lvds0-ox05b1s-csi0-4lanes-dtbs := imx952-evk.dtb \
 						    imx952-evk-ox05b1s-csi0-4lanes.dtbo
 dtb-$(CONFIG_ARCH_MXC) += imx952-evk-it6263-lvds0-ox05b1s-csi0-4lanes.dtb
 
-imx952-evk-ox03c10-csi0-dtbs := imx952-evk.dtb imx952-evk-ox03c10-csi0.dtbo
-dtb-$(CONFIG_ARCH_MXC) += imx952-evk-ox03c10-csi0.dtb
+imx952-evk-ox03c10-csi0-4lanes-dtbs := imx952-evk.dtb imx952-evk-ox03c10-csi0-4lanes.dtbo
+dtb-$(CONFIG_ARCH_MXC) += imx952-evk-ox03c10-csi0-4lanes.dtb
 
-imx952-evk-it6263-lvds0-ox03c10-csi0-dtbs := imx952-evk.dtb \
-					     imx952-evk-it6263-lvds0.dtbo \
-					     imx952-evk-ox03c10-csi0.dtbo
-dtb-$(CONFIG_ARCH_MXC) += imx952-evk-it6263-lvds0-ox03c10-csi0.dtb
+imx952-evk-it6263-lvds0-ox03c10-csi0-4lanes-dtbs := imx952-evk.dtb \
+						    imx952-evk-it6263-lvds0.dtbo \
+						    imx952-evk-ox03c10-csi0-4lanes.dtbo
+dtb-$(CONFIG_ARCH_MXC) += imx952-evk-it6263-lvds0-ox03c10-csi0-4lanes.dtb
+
+imx952-evk-ox03c10-csi0-2lanes-dtbs := imx952-evk.dtb imx952-evk-ox03c10-csi0-2lanes.dtbo
+dtb-$(CONFIG_ARCH_MXC) += imx952-evk-ox03c10-csi0-2lanes.dtb
+
+imx952-evk-it6263-lvds0-ox03c10-csi0-2lanes-dtbs := imx952-evk.dtb \
+						    imx952-evk-it6263-lvds0.dtbo \
+						    imx952-evk-ox03c10-csi0-2lanes.dtbo
+dtb-$(CONFIG_ARCH_MXC) += imx952-evk-it6263-lvds0-ox03c10-csi0-2lanes.dtb
+
+imx952-evk-ox03c10-csi1-2lanes-dtbs := imx952-evk.dtb imx952-evk-ox03c10-csi1-2lanes.dtbo
+dtb-$(CONFIG_ARCH_MXC) += imx952-evk-ox03c10-csi1-2lanes.dtb
+
+imx952-evk-it6263-lvds0-ox03c10-csi1-2lanes-dtbs := imx952-evk.dtb \
+						    imx952-evk-it6263-lvds0.dtbo \
+						    imx952-evk-ox03c10-csi1-2lanes.dtbo
+dtb-$(CONFIG_ARCH_MXC) += imx952-evk-it6263-lvds0-ox03c10-csi1-2lanes.dtb
 
 imx952-evk-ox05b1s-csi0-2lanes-dtbs := imx952-evk.dtb imx952-evk-ox05b1s-csi0-2lanes.dtbo
 dtb-$(CONFIG_ARCH_MXC) += imx952-evk-it6263-lvds0-ox05b1s-csi0-2lanes.dtb

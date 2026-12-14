@@ -73,7 +73,6 @@ struct fsl_mc_addr_translation_range {
 #define FSL_MC_GSR_BC_MASK	GENMASK(15, 8)
 #define FSL_MC_GSR_BC_SHIFT	8
 
-
 #define FSL_MC_FAPR	0x28
 #define MC_FAPR_PL	BIT(18)
 #define MC_FAPR_BMT	BIT(17)

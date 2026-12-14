@@ -513,6 +513,7 @@ static void rpcrdma_req_release(struct kref *kref)
 	 * so rpcrdma_sendctx_unmap() has cleared rl_sendctx.
 	 */
 	WARN_ON_ONCE(req->rl_sendctx);
+
 	kref_init(&req->rl_kref);
 
 #if defined(CONFIG_SUNRPC_BACKCHANNEL)

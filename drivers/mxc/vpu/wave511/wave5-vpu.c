@@ -14,6 +14,7 @@
 #include <linux/reset.h>
 #include <linux/iopoll.h>
 #include <linux/of_platform.h>
+#include <linux/math64.h>
 #include "wave5-vpu.h"
 #include "wave5-regdefine.h"
 #include "wave5-vpuconfig.h"
@@ -39,6 +40,66 @@ static const struct wave5_match_data nxp_wave511_data = {
 
 static int vpu_poll_interval = 5;
 module_param(vpu_poll_interval, int, 0644);
+
+#define WAVE5_UTIL_WINDOW_MS_MIN 500
+#define WAVE5_UTIL_WINDOW_MS_MAX 60000
+
+static unsigned int util_window_ms = 3000;
+module_param(util_window_ms, uint, 0644);
+MODULE_PARM_DESC(util_window_ms,
+		 "VPU core utilization window in ms (default 3000, clamped to 500..60000)");
+
+unsigned int wave5_vpu_util_window_ms(void)
+{
+	return clamp(util_window_ms, (unsigned int)WAVE5_UTIL_WINDOW_MS_MIN,
+		     (unsigned int)WAVE5_UTIL_WINDOW_MS_MAX);
+}
+
+#define WAVE5_CLK_RATE_CACHE_NS (20 * NSEC_PER_MSEC)
+
+static void wave5_vpu_get_clk(struct vpu_device *vpu_dev)
+{
+	int i;
+
+	if (!vpu_dev || !vpu_dev->num_clks || vpu_dev->clk_vpu)
+		return;
+
+	for (i = 0; i < vpu_dev->num_clks; i++) {
+		if (vpu_dev->clks[i].id && !strcmp(vpu_dev->clks[i].id, "vpu")) {
+			vpu_dev->clk_vpu = vpu_dev->clks[i].clk;
+			return;
+		}
+	}
+
+	vpu_dev->clk_vpu = vpu_dev->clks[0].clk;
+}
+
+unsigned long wave5_vpu_get_clk_rate(struct vpu_device *vpu_dev)
+{
+	ktime_t now;
+
+	if (!vpu_dev || !vpu_dev->clk_vpu)
+		return 0;
+
+	now = ktime_get_raw();
+	if (!vpu_dev->clk_rate ||
+	    ktime_to_ns(now - vpu_dev->clk_rate_ts) >= WAVE5_CLK_RATE_CACHE_NS) {
+		vpu_dev->clk_rate = clk_get_rate(vpu_dev->clk_vpu);
+		vpu_dev->clk_rate_ts = now;
+	}
+
+	return vpu_dev->clk_rate;
+}
+
+u64 wave5_vpu_cycle_to_ns(struct vpu_device *vpu_dev, u64 cycle)
+{
+	unsigned long rate = wave5_vpu_get_clk_rate(vpu_dev);
+
+	if (!rate)
+		return 0;
+
+	return div_u64(cycle * NSEC_PER_SEC, rate);
+}
 
 int wave5_vpu_wait_interrupt(struct vpu_instance *inst, unsigned int timeout)
 {
@@ -315,6 +376,8 @@ static void wave5_vpu_on_boot(struct device *dev)
 	vpu_dev->product_code = wave5_vdi_read_register(vpu_dev, W5_VPU_RET_PRODUCT_VERSION);
 	vpu_dev->product = wave5_vpu_get_product_id(vpu_dev);
 
+	wave5_vpu_util_reset_cursor(vpu_dev);
+
 	ret = wave5_vpu_get_version_info(dev, &revision, &product_id);
 	if (ret) {
 		dev_err(dev, "vpu_get_version_info fail: %d\n", ret);
@@ -436,9 +499,16 @@ static int wave5_vpu_probe(struct platform_device *pdev)
 		dev_info(&pdev->dev, "it's a follower vpu device\n");
 	}
 
-	mutex_init(&dev->dev_lock);
-	mutex_init(&dev->hw_lock);
+	ret = devm_mutex_init(&pdev->dev, &dev->dev_lock);
+	if (ret)
+		return ret;
+
+	ret = devm_mutex_init(&pdev->dev, &dev->hw_lock);
+	if (ret)
+		return ret;
+
 	spin_lock_init(&dev->inst_lock);
+	wave5_vpu_util_init(dev);
 	dev_set_drvdata(&pdev->dev, dev);
 	dev->dev = &pdev->dev;
 	dev->res = match_data;
@@ -466,6 +536,7 @@ static int wave5_vpu_probe(struct platform_device *pdev)
 		ret = 0;
 	}
 	dev->num_clks = ret;
+	wave5_vpu_get_clk(dev);
 
 	spin_lock_init(&dev->irq_lock);
 	ret = kfifo_alloc(&dev->irq_fifo,
@@ -479,7 +550,7 @@ static int wave5_vpu_probe(struct platform_device *pdev)
 	dev->irq = platform_get_irq(pdev, 0);
 	if (dev->irq < 0) {
 		dev_err(&pdev->dev, "failed to get irq resource, falling back to polling\n");
-		hrtimer_setup(&dev->hrtimer, wave5_vpu_timer_callback, CLOCK_MONOTONIC,
+		hrtimer_setup(&dev->hrtimer, &wave5_vpu_timer_callback, CLOCK_MONOTONIC,
 			      HRTIMER_MODE_REL_PINNED);
 		dev->worker = kthread_create_worker(0, "vpu_irq_thread");
 		if (IS_ERR(dev->worker)) {
@@ -571,12 +642,10 @@ static void wave5_vpu_remove(struct platform_device *pdev)
 		hrtimer_cancel(&dev->hrtimer);
 	}
 
-	mutex_destroy(&dev->dev_lock);
-	mutex_destroy(&dev->hw_lock);
-	kfifo_free(&dev->irq_fifo);
-	reset_control_assert(dev->resets);
 	wave5_vpu_dec_unregister_device(dev);
 	v4l2_device_unregister(&dev->v4l2_dev);
+	kfifo_free(&dev->irq_fifo);
+	reset_control_assert(dev->resets);
 	wave5_vdi_free_dma_memory(&dev->temp_vbuf);
 }
 

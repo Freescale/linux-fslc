@@ -22,6 +22,7 @@ struct vpu_buffer {
 	struct v4l2_m2m_buffer v4l2_m2m_buf;
 	bool consumed;
 	u32 average_qp;
+	ktime_t ts_input;
 };
 
 enum vpu_fmt_type {
@@ -59,5 +60,8 @@ static inline bool coda_vpu_both_queues_are_streaming(struct vpu_instance *inst)
 
 int coda_vpu_enc_register_device(struct vpu_device *vpu);
 void coda_vpu_enc_unregister_device(struct vpu_device *vpu);
+
+unsigned long coda_vpu_get_clk_rate(struct vpu_device *vpu);
+u64 coda_vpu_cycle_to_ns(struct vpu_device *vpu, u64 cycle);
 
 #endif

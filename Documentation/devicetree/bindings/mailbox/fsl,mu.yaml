@@ -31,12 +31,14 @@ properties:
       - const: fsl,imx8ulp-mu-s4
       - const: fsl,imx93-mu-s4
       - const: fsl,imx94-mu-prime
+      - const: fsl,imx94-mu-prime-uio
       - const: fsl,imx94-mu-v2x
       - const: fsl,imx95-mu
       - const: fsl,imx95-mu-cm0p
       - const: fsl,imx95-mu-ele
       - const: fsl,imx95-mu-v2x
       - const: fsl,imx952-mu-prime
+      - const: fsl,imx952-mu-prime-uio
       - items:
           - const: fsl,imx93-mu
           - const: fsl,imx8ulp-mu
@@ -64,11 +66,20 @@ properties:
 
   reg:
     minItems: 1
-    maxItems: 2
+    items:
+      - description: message unit registers
+      - description: |
+          Buffer region shared with the remote processor, used to pass
+          payloads that do not fit in the transmit registers. Present only
+          on units that carry such a region; its location and extent vary
+          per instance.
+      - description: |
+          Address translation unit the remote processor uses to reach system
+          memory. Present only on units placed behind one.
 
   reg-names:
     minItems: 1
-    maxItems: 2
+    maxItems: 3
 
   memory-region:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -154,38 +165,35 @@ allOf:
       patternProperties:
         "^sram@[a-f0-9]+$":
           type: object
-  # MU Prime requires 2 register regions (MU + ATU)
+  # MU Prime carries its own buffer region and sits behind an ATU
   - if:
       properties:
         compatible:
           enum:
             - fsl,imx94-mu-prime
+            - fsl,imx94-mu-prime-uio
             - fsl,imx952-mu-prime
+            - fsl,imx952-mu-prime-uio
     then:
       properties:
         reg:
-          minItems: 2
-          maxItems: 2
+          minItems: 3
+          maxItems: 3
 
         reg-names:
           items:
             - const: prime
+            - const: mubuf
             - const: atu
 
         interrupts:
           maxItems: 1
-
-        interrupt-names:
-          items:
-            - const: tx
-            - const: rx
 
         memory-region:
           description: External DDR region for V2X messaging
 
       required:
         - reg-names
-        - interrupt-names
 
 patternProperties:
   "^sram@[a-f0-9]+$":
@@ -242,9 +250,9 @@ examples:
     mailbox@47320000 {
         compatible = "fsl,imx94-mu-prime";
         reg = <0x47320000 0x10000>,
+              <0x47328000 0x100>,
               <0x42680000 0x200>;
-        reg-names = "prime", "atu";
+        reg-names = "prime", "mubuf", "atu";
         interrupts = <GIC_SPI 384 IRQ_TYPE_LEVEL_HIGH>;
-        interrupt-names = "tx", "rx";
         #mbox-cells = <2>;
     };

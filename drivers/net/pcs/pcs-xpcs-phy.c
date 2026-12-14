@@ -270,9 +270,11 @@
 #define MII_DIG_CTRL1_BYP_PWRUP			BIT(1)
 #define MII_DIG_CTRL1_EN_2_5G_MODE		BIT(2)
 #define MII_DIG_CTRL1_CL37_TMR_OVR_RIDE		BIT(3)
+#define MII_DIG_CTRL1_MAC_AUTO_SW		BIT(9)
 #define MII_DIG_CTRL1_VR_RST			BIT(15)
 #define MII_AN_CTRL					0x10002
 #define MII_AN_CTRL_MII_AN_INTR_EN		BIT(0)
+#define MII_AN_CTRL_PCS_MODE_MASK		GENMASK(2, 1)
 #define MII_AN_CTRL_TX_CONFIG			BIT(3)
 #define MII_AN_INTR_STS					0x10004
 #define MII_AN_INTR_STS_CL37_ANCMPLT_INTR	BIT(0)
@@ -378,6 +380,39 @@ static void xpcs_modify_an_enable(struct dw_xpcs *xpcs, bool an)
 {
 	xpcs_phy_modify(xpcs, XPCS_DEV, MDIO_MMD_VEND2, MII_CTRL, MII_CTRL_AN_ENABLE,
 			an ? MII_CTRL_AN_ENABLE : 0);
+}
+
+static int xpcs_phy_an_ctrl_save(struct dw_xpcs *xpcs, u16 *an_ctrl, u16 *dig_ctrl1)
+{
+	int ret;
+
+	ret = xpcs_read(xpcs, MDIO_MMD_VEND2, XPCS_PHY_REG(MII_AN_CTRL));
+	if (ret < 0)
+		return ret;
+	*an_ctrl = ret;
+
+	ret = xpcs_read(xpcs, MDIO_MMD_VEND2, XPCS_PHY_REG(MII_DIG_CTRL1));
+	if (ret < 0)
+		return ret;
+	*dig_ctrl1 = ret;
+
+	return 0;
+}
+
+static int xpcs_phy_an_ctrl_restore(struct dw_xpcs *xpcs, u16 an_ctrl, u16 dig_ctrl1)
+{
+	int ret;
+
+	ret = xpcs_phy_modify(xpcs, XPCS_DEV, MDIO_MMD_VEND2, MII_AN_CTRL,
+			      MII_AN_CTRL_PCS_MODE_MASK | MII_AN_CTRL_TX_CONFIG,
+			      an_ctrl & (MII_AN_CTRL_PCS_MODE_MASK |
+			      MII_AN_CTRL_TX_CONFIG));
+	if (ret)
+		return ret;
+
+	return xpcs_phy_modify(xpcs, XPCS_DEV, MDIO_MMD_VEND2, MII_DIG_CTRL1,
+			       MII_DIG_CTRL1_MAC_AUTO_SW, dig_ctrl1 &
+			       MII_DIG_CTRL1_MAC_AUTO_SW);
 }
 
 static void mx95_xpcs_phy_reg_lock(struct dw_xpcs *xpcs)
@@ -1204,6 +1239,17 @@ timeout:
 	return -ETIMEDOUT;
 }
 
+static void xpcs_phy_sgmii_post_config(struct dw_xpcs *xpcs, bool is_2p5g)
+{
+	u16 val;
+
+	val = FIELD_PREP(DW_VR_MII_PCS_MODE_MASK,
+			 is_2p5g ? 0 : DW_VR_MII_PCS_MODE_C37_SGMII);
+	xpcs_phy_modify(xpcs, XPCS_DEV, MDIO_MMD_VEND2, MII_AN_CTRL,
+			DW_VR_MII_PCS_MODE_MASK, val);
+	xpcs_modify_an_enable(xpcs, !is_2p5g);
+}
+
 static int imx94_xpcs_phy_sgmii_config(struct dw_xpcs *xpcs, bool is_2p5g)
 {
 	int ret;
@@ -1229,6 +1275,8 @@ static int imx94_xpcs_phy_sgmii_config(struct dw_xpcs *xpcs, bool is_2p5g)
 	ret = xpcs_phy_common_init_seq_2(xpcs, false);
 	if (ret)
 		return ret;
+
+	xpcs_phy_sgmii_post_config(xpcs, is_2p5g);
 
 	ret = xpcs_phy_reg_unlock(xpcs);
 	if (ret)
@@ -1462,7 +1510,12 @@ timeout:
 
 int imx952_xpcs_phy_sgmii_config(struct dw_xpcs *xpcs)
 {
+	u16 an_ctrl, dig_ctrl1;
 	int ret;
+
+	ret = xpcs_phy_an_ctrl_save(xpcs, &an_ctrl, &dig_ctrl1);
+	if (ret)
+		return ret;
 
 	ret = imx952_xpcs_phy_mpll_sel(xpcs);
 	if (ret)
@@ -1480,7 +1533,7 @@ int imx952_xpcs_phy_sgmii_config(struct dw_xpcs *xpcs)
 	if (ret)
 		return ret;
 
-	return 0;
+	return xpcs_phy_an_ctrl_restore(xpcs, an_ctrl, dig_ctrl1);
 }
 
 static int imx95_xpcs_phy_mplla_configuration_sgmii(struct dw_xpcs *xpcs)
@@ -2016,6 +2069,8 @@ static int imx95_xpcs_phy_sgmii_config(struct dw_xpcs *xpcs, bool is_2p5g)
 	ret = xpcs_phy_common_init_seq_2(xpcs, true);
 	if (ret)
 		return ret;
+
+	xpcs_phy_sgmii_post_config(xpcs, is_2p5g);
 
 	ret = xpcs_phy_reg_unlock(xpcs);
 	if (ret)
