@@ -135,9 +135,7 @@ static u16 dpaa2_switch_port_set_fdb(struct ethsw_port_priv *port_priv,
 	struct list_head *iter, *iter2;
 	int i;
 
-	/* If we leave a bridge (bridge_dev is NULL), find an unused
-	 * FDB and use that.
-	 */
+	/* If we leave a bridge (bridge_dev is NULL), assign an FDB. */
 	if (!bridge_dev) {
 		if (port_priv->lag) {
 			/* This port leaves a bridge, but it's still under a
@@ -175,17 +173,27 @@ static u16 dpaa2_switch_port_set_fdb(struct ethsw_port_priv *port_priv,
 			}
 
 		} else {
-			fdb = dpaa2_switch_fdb_get_unused(port_priv->ethsw_data);
+			bool last_fdb_user = true;
 
-			/* If there is no unused FDB, we must be the last port that
-			 * leaves the last bridge, all the others are standalone. We
-			 * can just keep the FDB that we already have.
-			 */
+			for (i = 0; i < ethsw->sw_attr.num_ifs; i++) {
+				if (!ethsw->ports[i] || ethsw->ports[i] == port_priv)
+					continue;
+				if (ethsw->ports[i]->fdb == port_priv->fdb) {
+					last_fdb_user = false;
+					break;
+				}
+			}
 
-			if (!fdb) {
+			/* The last user can keep the FDB. */
+			if (last_fdb_user) {
 				port_priv->fdb->bridge_dev = NULL;
 				return 0;
 			}
+
+			/* There must be an unused FDB for each standalone port. */
+			fdb = dpaa2_switch_fdb_get_unused(port_priv->ethsw_data);
+			if (WARN_ON(!fdb))
+				return 0;
 
 			port_priv->fdb = fdb;
 			port_priv->fdb->in_use = true;
