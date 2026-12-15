@@ -1220,7 +1220,6 @@ static void mxc_jpeg_device_run(void *priv)
 		mxc_jpeg_dec_mode_go(dev, reg);
 	}
 	schedule_delayed_work(&ctx->task_timer, msecs_to_jiffies(hw_timeout));
-end:
 	spin_unlock_irqrestore(&ctx->mxc_jpeg->hw_lock, flags);
 	return;
 buf_finish:
