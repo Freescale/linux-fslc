@@ -473,6 +473,7 @@ MODULE_DEVICE_TABLE(acpi, gpio_acpi_ids);
 static struct platform_driver mpc8xxx_plat_driver = {
 	.probe		= mpc8xxx_probe,
 	.remove_new	= mpc8xxx_remove,
+	.shutdown	= mpc8xxx_remove,
 	.suspend	= mpc8xxx_suspend,
 	.resume		= mpc8xxx_resume,
 	.driver		= {
