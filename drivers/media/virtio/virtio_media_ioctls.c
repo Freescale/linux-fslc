@@ -780,6 +780,7 @@ virtio_media_realloc_buffers(struct virtio_media_buffer **old_buffers,
 			kvfree(buffers);
 			return NULL;
 		}
+		INIT_LIST_HEAD(&buffers[i]->list);
 	}
 
 	return buffers;
@@ -799,15 +800,38 @@ static struct virtio_media_buffer **virtio_media_alloc_buffers(size_t count)
 	return virtio_media_realloc_buffers(NULL, 0, count);
 }
 
+static void virtio_media_set_streaming_locked(struct virtio_media_session *session,
+					      struct virtio_media_queue_state *queue,
+					      bool streaming)
+{
+	lockdep_assert_held(&session->queues_lock);
+
+	/*
+	 * Paired with the READ_ONCE() in virtio_media_dqbuf(), which reads
+	 * ->streaming without queues_lock across its blocking wait.
+	 */
+	WRITE_ONCE(queue->streaming, streaming);
+
+	/*
+	 * Streaming off removes the buffers a blocking DQBUF (or poll) is
+	 * waiting for, so wake the waiters to re-evaluate instead of sleeping
+	 * forever on a queue that will never complete another buffer.
+	 */
+	if (!streaming)
+		wake_up(&session->dqbuf_wait);
+}
+
 /**
  * virtio_media_clear_queue_locked() - clear all pending buffers on a
  *                                     streamed-off queue.
+ * @session: session which the queue to clear belongs to.
  * @queue: state of the queue to clear.
  *
  * Must be called with @session->queues_lock held. See
  * virtio_media_clear_queue() for the locked wrapper used by STREAMOFF.
  */
-static void virtio_media_clear_queue_locked(struct virtio_media_queue_state *queue)
+static void virtio_media_clear_queue_locked(struct virtio_media_session *session,
+					    struct virtio_media_queue_state *queue)
 {
 	struct list_head *p, *n;
 	int i;
@@ -816,7 +840,7 @@ static void virtio_media_clear_queue_locked(struct virtio_media_queue_state *que
 		struct virtio_media_buffer *dqbuf =
 			list_entry(p, struct virtio_media_buffer, list);
 
-		list_del(&dqbuf->list);
+		list_del_init(&dqbuf->list);
 	}
 
 	/* All buffers are now dequeued. */
@@ -826,7 +850,7 @@ static void virtio_media_clear_queue_locked(struct virtio_media_queue_state *que
 	}
 
 	queue->queued_bufs = 0;
-	queue->streaming = false;
+	virtio_media_set_streaming_locked(session, queue, false);
 	queue->is_capture_last = false;
 }
 
@@ -843,7 +867,7 @@ static void virtio_media_clear_queue(struct virtio_media_session *session,
 				     struct virtio_media_queue_state *queue)
 {
 	scoped_guard(mutex, &session->queues_lock)
-		virtio_media_clear_queue_locked(queue);
+		virtio_media_clear_queue_locked(session, queue);
 }
 
 /*
@@ -1061,16 +1085,71 @@ static int virtio_media_streamon(struct file *file, void *fh,
 {
 	struct v4l2_fh *vfh = file_to_v4l2_fh(file);
 	struct virtio_media_session *session = fh_to_session(vfh);
+	struct virtio_media *vv = to_virtio_media(vfh->vdev);
 	int ret;
 
 	if (i > VIRTIO_MEDIA_LAST_QUEUE)
 		return -EINVAL;
 
-	ret = virtio_media_send_w_ioctl(vfh, VIDIOC_STREAMON, &i, sizeof(i));
-	if (ret < 0)
-		return ret;
+	/*
+	 * Drop any DQBUF events the host stashed for the previous stream
+	 * generation before re-arming the queue: once streaming is set they
+	 * would pass the checks in process_dqbuf_event() and be mistaken for
+	 * completions of this generation. The event queue is independent from
+	 * the command queue, so a seek (STREAMOFF immediately followed by
+	 * STREAMON) can otherwise leak a stale event into the new stream.
+	 */
+	virtio_media_process_events(vv);
 
-	session->queues[i].streaming = true;
+	scoped_guard(mutex, &session->queues_lock) {
+		/*
+		 * Mirror vb2_core_streamon(): STREAMON on a queue that is
+		 * already streaming is a no-op. Without it the host could
+		 * reject the repeat and send the rollback below through a
+		 * live queue, desynchronising the flag the event path gates
+		 * on and discarding its pending completions.
+		 */
+		if (session->queues[i].streaming)
+			return 0;
+
+		virtio_media_set_streaming_locked(session, &session->queues[i],
+						  true);
+	}
+
+	ret = virtio_media_send_w_ioctl(vfh, VIDIOC_STREAMON, &i, sizeof(i));
+	if (ret < 0) {
+		/*
+		 * The attempt failed, so the host is not streaming. Roll the
+		 * queue back and reap any completion the worker may have moved
+		 * into pending_dqbufs in the open window, otherwise poll() would
+		 * keep reporting EPOLLIN on a queue DQBUF now rejects.
+		 */
+		scoped_guard(mutex, &session->queues_lock) {
+			struct virtio_media_queue_state *queue =
+				&session->queues[i];
+			struct virtio_media_buffer *dqbuf, *tmp;
+
+			virtio_media_set_streaming_locked(session, queue, false);
+			list_for_each_entry_safe(dqbuf, tmp,
+						 &queue->pending_dqbufs, list) {
+				list_del_init(&dqbuf->list);
+				/*
+				 * The host returned the buffer, so dropping its
+				 * completion hands it back to userspace. Clear
+				 * the ownership flags and prepared state like
+				 * DQBUF/clear_queue do, otherwise a later QBUF of
+				 * the same index skips __virtio_media_buf_prepare()
+				 * and reuses the stale `m` union and dma-buf
+				 * bindings.
+				 */
+				dqbuf->buffer.flags &=
+					~(V4L2_BUF_FLAG_QUEUED | V4L2_BUF_FLAG_DONE);
+				dqbuf->prepared = false;
+			}
+		}
+		return ret;
+	}
+
 	virtio_media_record_flow(session, VIRTIO_MEDIA_FLOW_STREAMON, i, 0);
 
 	return 0;
@@ -1081,6 +1160,7 @@ static int virtio_media_streamoff(struct file *file, void *fh,
 {
 	struct v4l2_fh *vfh = file_to_v4l2_fh(file);
 	struct virtio_media_session *session = fh_to_session(vfh);
+	struct virtio_media *vv = to_virtio_media(vfh->vdev);
 	int ret;
 
 	if (i > VIRTIO_MEDIA_LAST_QUEUE)
@@ -1089,6 +1169,14 @@ static int virtio_media_streamoff(struct file *file, void *fh,
 	ret = virtio_media_send_w_ioctl(vfh, VIDIOC_STREAMOFF, &i, sizeof(i));
 	if (ret < 0)
 		return ret;
+
+	/*
+	 * Best-effort drain of DQBUF events the host already produced on the
+	 * (independent) event queue, so clear_queue below reaps them in one
+	 * pass. Not a correctness guarantee - a stale event flushed later is
+	 * dropped by the !streaming check in process_dqbuf_event().
+	 */
+	virtio_media_process_events(vv);
 
 	virtio_media_clear_queue(session, &session->queues[i]);
 	virtio_media_record_flow(session, VIRTIO_MEDIA_FLOW_STREAMOFF, i, 0);
@@ -1174,7 +1262,7 @@ static int virtio_media_reqbufs(struct file *file, void *fh,
 	 * can never re-queue or dereference a buffer that is about to be freed.
 	 */
 	scoped_guard(mutex, &session->queues_lock) {
-		virtio_media_clear_queue_locked(queue);
+		virtio_media_clear_queue_locked(session, queue);
 		virtio_media_free_queue_buffers(queue);
 
 		queue->buffers = new_buffers;
@@ -1492,6 +1580,23 @@ static int virtio_media_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
 
 	buffer = queue->buffers[b->index];
 
+	scoped_guard(mutex, &session->queues_lock) {
+		if (buffer->buffer.flags &
+		    (V4L2_BUF_FLAG_QUEUED | V4L2_BUF_FLAG_DONE)) {
+			struct video_device *video_dev = video_devdata(file);
+			struct virtio_media *vv = to_virtio_media(video_dev);
+
+			v4l2_err(&vv->v4l2_dev,
+				 "fail to qbuf buffer[%d] flags 0x%x\n",
+				 b->index, buffer->buffer.flags);
+			return -EINVAL;
+		}
+
+		old_flags = buffer->buffer.flags;
+		buffer->buffer.flags = V4L2_BUF_FLAG_QUEUED;
+		queue->queued_bufs += 1;
+	}
+
 	/*
 	 * Prepare the buffer if it was not already PREPARE_BUF'd. This records
 	 * the `m` union and binds any dma-buf planes; if it was prepared the
@@ -1499,10 +1604,7 @@ static int virtio_media_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
 	 */
 	ret = __virtio_media_buf_prepare(vfh, b);
 	if (ret)
-		return ret;
-
-	old_flags = buffer->buffer.flags;
-	buffer->buffer.flags = V4L2_BUF_FLAG_QUEUED;
+		goto err_unclaim;
 
 	/*
 	 * The buffer memory is a host buffer mapped into the guest
@@ -1511,26 +1613,9 @@ static int virtio_media_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
 	 */
 	virtio_media_sync_buffer(session, b->type, b->index, DMA_TO_DEVICE);
 
-	scoped_guard(mutex, &session->queues_lock)
-		queue->queued_bufs += 1;
 	ret = virtio_media_send_buffer_ioctl(vfh, VIDIOC_QBUF, b);
-	if (ret) {
-		/* Rollback the previous flags as the buffer is not queued. */
-		buffer->buffer.flags = old_flags;
-		scoped_guard(mutex, &session->queues_lock)
-			queue->queued_bufs -= 1;
-		/*
-		 * The QBUF was rejected, so the buffer never entered the
-		 * device's queue: return it to the unprepared state (as
-		 * videobuf2 does when __buf_prepare/qbuf fails). This matters
-		 * for V4L2_MEMORY_DMABUF, where the index is only a slot and a
-		 * retry may carry a different dma-buf fd; re-running prepare
-		 * next time rebinds the planes instead of reusing a stale
-		 * binding.
-		 */
-		buffer->prepared = false;
-		return ret;
-	}
+	if (ret)
+		goto err_unclaim;
 
 	/*
 	 * Diagnostic counter only. Written solely from this ioctl context
@@ -1543,6 +1628,23 @@ static int virtio_media_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
 	virtio_media_fill_buffer_prepared(buffer, b);
 
 	return 0;
+
+err_unclaim:
+	scoped_guard(mutex, &session->queues_lock) {
+		/*
+		 * The host can complete the buffer while the command is still
+		 * in flight (typically a response lost to the timeout). Its
+		 * completion is authoritative and already accounted for, so
+		 * only unclaim a buffer the worker has not taken.
+		 */
+		if (list_empty(&buffer->list) &&
+		    !(buffer->buffer.flags & V4L2_BUF_FLAG_DONE)) {
+			buffer->buffer.flags = old_flags;
+			queue->queued_bufs -= 1;
+		}
+	}
+	buffer->prepared = false;
+	return ret;
 }
 
 static int virtio_media_dqbuf(struct file *file, void *fh,
@@ -1575,7 +1677,7 @@ static int virtio_media_dqbuf(struct file *file, void *fh,
 
 	if (queue->allocated_bufs == 0)
 		return -EINVAL;
-	else if (!queue->streaming)
+	else if (!READ_ONCE(queue->streaming))
 		return -EINVAL;
 
 	if (!session->nonblocking_dequeue) {
@@ -1586,10 +1688,26 @@ static int virtio_media_dqbuf(struct file *file, void *fh,
 		 */
 		mutex_unlock(&vv->vlock);
 		ret = wait_event_interruptible(session->dqbuf_wait,
-					       !list_empty(buffer_queue));
+					       !list_empty(buffer_queue) ||
+					       !READ_ONCE(queue->streaming) ||
+					       READ_ONCE(session->error));
 		mutex_lock(&vv->vlock);
 		if (ret)
 			return -EINTR;
+
+		/*
+		 * A concurrent STREAMOFF (or a host error) can wake us with no
+		 * buffer to hand back. Bail out rather than continue on and
+		 * return -EAGAIN as if this were a non-blocking dequeue.
+		 *
+		 * ->streaming and ->error are written under queues_lock, which
+		 * is not held here (vv->vlock is dropped across the wait). The
+		 * authoritative dequeue runs under queues_lock below with a
+		 * fresh list_empty() recheck; these lockless reads only pick
+		 * the error code on an empty wakeup, so READ_ONCE() is enough.
+		 */
+		if (list_empty(buffer_queue))
+			return READ_ONCE(queue->streaming) ? -EAGAIN : -EINVAL;
 	}
 
 	scoped_guard(mutex, &session->queues_lock) {
@@ -1597,7 +1715,9 @@ static int virtio_media_dqbuf(struct file *file, void *fh,
 			dqbuf = list_first_entry(buffer_queue,
 						 struct virtio_media_buffer,
 						 list);
-			list_del(&dqbuf->list);
+			list_del_init(&dqbuf->list);
+			dqbuf->buffer.flags &=
+				~(V4L2_BUF_FLAG_QUEUED | V4L2_BUF_FLAG_DONE);
 		}
 	}
 	if (!dqbuf)
@@ -1610,9 +1730,6 @@ static int virtio_media_dqbuf(struct file *file, void *fh,
 	 */
 	virtio_media_sync_buffer(session, b->type, dqbuf->buffer.index,
 				 DMA_FROM_DEVICE);
-
-	/* Clear the DONE flag as the buffer is now being dequeued. */
-	dqbuf->buffer.flags &= ~V4L2_BUF_FLAG_DONE;
 
 	/*
 	 * The buffer leaves the driver's hands: it must be prepared again

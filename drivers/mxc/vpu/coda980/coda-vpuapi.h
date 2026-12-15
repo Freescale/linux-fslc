@@ -12,6 +12,7 @@
 #include <linux/idr.h>
 #include <linux/pm_runtime.h>
 #include <linux/debugfs.h>
+#include <linux/spinlock.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/v4l2-ctrls.h>
@@ -444,6 +445,16 @@ struct vpu_instance_ops {
 	void (*finish_process)(struct vpu_instance *inst);
 };
 
+struct coda_performance_info {
+	ktime_t ts_start; /* session start, stamped at output streamon */
+	ktime_t ts_first; /* first completed frame */
+	ktime_t ts_last; /* last completed frame */
+	s64 latency_first;
+	s64 latency_max;
+	s64 min_process_time;
+	s64 max_process_time;
+};
+
 struct vpu_instance {
 	struct v4l2_fh v4l2_fh;
 	struct v4l2_ctrl_handler v4l2_ctrl_hdl;
@@ -489,9 +500,60 @@ struct vpu_instance {
 	u32 qp_min;
 	u32 qp_max;
 	u64 total_frame_size;
+	struct coda_performance_info performance;
 
 	struct dentry *debugfs;
 	struct imx_mur_node *recorder;
+};
+
+/*
+ * Per-core utilization accounting. Each completed command appends one event
+ * into a fixed ring; the percentage and recent list are derived at read time.
+ * coda980 exposes only BIT_FRAME_CYCLE and serializes commands, so there is one
+ * metric ("vpu engine") and no cursor to union overlapping frames.
+ */
+#define CODA_UTIL_EVENTS 1024
+
+struct coda_util_event {
+	u64 ts;          /* completion instant, ktime_get_raw() ns */
+	u64 eng_busy_ns; /* engine busy time for this frame (frame_cycle) */
+	u32 frame_size;  /* encoded bitstream size in bytes */
+	u32 average_qp;  /* average CTU qp for this frame */
+	u32 inst_id;     /* instance id */
+};
+
+struct coda_core_util {
+	spinlock_t lock; /* protects the whole struct */
+	struct coda_util_event events[CODA_UTIL_EVENTS];
+	u64 head; /* next write position; idx = head % CODA_UTIL_EVENTS */
+	u64 total_eng_busy_ns;
+	u64 total_cmds; /* events ever appended (monotonic); also == head */
+	u64 dropped;
+};
+
+/* One recent per-frame sample copied out for debugfs. */
+struct coda_util_frame {
+	u64 ts;
+	u64 eng_busy_ns;
+	u32 frame_size;
+	u32 average_qp;
+	u32 inst_id;
+};
+
+#define CODA_UTIL_RECENT 16
+
+struct coda_util_snapshot {
+	u32 window_ms;
+	u64 win_eng_busy_ns;
+	u64 max_eng_busy_ns;
+	u64 span_ns;
+	u32 win_frames; /* completed commands inside the window */
+	u32 eng_permille; /* "vpu engine" utilization, tenths of a percent */
+	u64 total_cmds;
+	u64 dropped;
+	u64 now_ns; /* read instant, for ts_rel computation */
+	u32 nr_recent; /* valid entries in recent[] */
+	struct coda_util_frame recent[CODA_UTIL_RECENT];
 };
 
 struct vpu_device {
@@ -519,9 +581,13 @@ struct vpu_device {
 	struct kthread_worker *worker;
 	int num_clks;
 	struct clk_bulk_data *clks;
+	struct clk *clk_vpu;
+	unsigned long clk_rate; /* cached clk_vpu rate, see coda_vpu_get_clk_rate() */
+	ktime_t clk_rate_ts; /* timestamp of the cached clk_rate */
 	u32 reg_bk[64];
 	struct dentry *debugfs;
 	struct imx_mur_node *recorder;
+	struct coda_core_util util;
 };
 
 int coda_vpuapi_init_with_bitcode(struct device *dev, u8 *code, size_t size);
@@ -536,5 +602,12 @@ int coda_vpuapi_enc_register_frame_buffer(struct vpu_instance *inst, unsigned in
 int coda_vpuapi_enc_start_one_frame(struct vpu_instance *inst, struct coda_enc_param *param,
 				    u32 *fail_res);
 int coda_vpuapi_enc_get_output_info(struct vpu_instance *inst, struct coda_enc_output_info *info);
+
+void coda_vpu_util_init(struct vpu_device *dev);
+void coda_vpu_util_account(struct vpu_device *dev, const struct coda_enc_output_info *info,
+			   u32 inst_id);
+void coda_vpu_util_get(struct vpu_device *dev, struct coda_util_snapshot *out);
+void coda_vpu_util_inst_max(struct vpu_device *dev, u32 inst_id, u64 *max_eng_ns);
+unsigned int coda_vpu_util_window_ms(void);
 
 #endif

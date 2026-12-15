@@ -731,7 +731,7 @@ static int wave6_allocate_aux_buffer(struct vpu_instance *inst,
 	size_info.height = inst->codec_rect.height;
 	size_info.type = type;
 
-	if (num > WAVE6_MAX_FBS) {
+	if (num >= WAVE6_MAX_FBS) {
 		dev_err(inst->dev->dev,
 			"%s: buffer num %d exceeds max %u (type %d)\n",
 			__func__, num, WAVE6_MAX_FBS, type);
@@ -826,7 +826,7 @@ static int wave6_update_seq_param(struct vpu_instance *inst)
 
 static int wave6_vpu_enc_start_encode(struct vpu_instance *inst)
 {
-	int ret;
+	int ret = -EINVAL;
 	struct vb2_v4l2_buffer *src_buf = NULL;
 	struct vb2_v4l2_buffer *dst_buf = NULL;
 	struct vpu_buffer *src_vbuf = NULL;
@@ -980,6 +980,17 @@ static void wave6_handle_encoded_frame(struct vpu_instance *inst,
 	dst_vpu_buf = wave6_to_vpu_buf(dst_buf);
 
 	dst_vpu_buf->average_qp = info->avg_ctu_qp;
+	inst->qp_sum += info->avg_ctu_qp;
+	inst->total_frame_size += info->bitstream_size;
+	if (!inst->processed_buf_num) {
+		inst->qp_min = info->avg_ctu_qp;
+		inst->qp_max = info->avg_ctu_qp;
+	} else {
+		if (info->avg_ctu_qp < inst->qp_min)
+			inst->qp_min = info->avg_ctu_qp;
+		if (info->avg_ctu_qp > inst->qp_max)
+			inst->qp_max = info->avg_ctu_qp;
+	}
 	dst_vpu_buf->ts_input = vpu_buf->ts_input;
 	dst_vpu_buf->ts_start = vpu_buf->ts_start;
 	dst_vpu_buf->ts_finish = ktime_get_raw();
@@ -1100,7 +1111,7 @@ static int wave6_vpu_enc_enum_framesizes(struct file *f, void *fh, struct v4l2_f
 
 static int wave6_vpu_enc_enum_fmt_cap(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(file));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(file);
 	const struct vpu_format *vpu_fmt;
 
 	dev_dbg(inst->dev->dev, "index : %d\n", f->index);
@@ -1117,7 +1128,7 @@ static int wave6_vpu_enc_enum_fmt_cap(struct file *file, void *fh, struct v4l2_f
 
 static int wave6_vpu_enc_try_fmt_cap(struct file *file, void *fh, struct v4l2_format *f)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(file));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(file);
 	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
 	const struct vpu_format *vpu_fmt;
 	int width, height;
@@ -1235,7 +1246,7 @@ static void wave6_vpu_enc_set_roi_map(struct vpu_instance *inst, s32 *user_map, 
 
 static int wave6_vpu_enc_s_fmt_cap(struct file *file, void *fh, struct v4l2_format *f)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(file));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(file);
 	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
 	int i, ret;
 
@@ -1272,7 +1283,7 @@ static int wave6_vpu_enc_s_fmt_cap(struct file *file, void *fh, struct v4l2_form
 
 static int wave6_vpu_enc_g_fmt_cap(struct file *file, void *fh, struct v4l2_format *f)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(file));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(file);
 	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
 	int i;
 
@@ -1297,7 +1308,7 @@ static int wave6_vpu_enc_g_fmt_cap(struct file *file, void *fh, struct v4l2_form
 
 static int wave6_vpu_enc_enum_fmt_out(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(file));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(file);
 	const struct vpu_format *vpu_fmt;
 
 	dev_dbg(inst->dev->dev, "%s: index %d\n", __func__, f->index);
@@ -1314,7 +1325,7 @@ static int wave6_vpu_enc_enum_fmt_out(struct file *file, void *fh, struct v4l2_f
 
 static int wave6_vpu_enc_try_fmt_out(struct file *file, void *fh, struct v4l2_format *f)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(file));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(file);
 	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
 	const struct vpu_format *vpu_fmt;
 	int width, height;
@@ -1357,7 +1368,7 @@ static int wave6_vpu_enc_try_fmt_out(struct file *file, void *fh, struct v4l2_fo
 
 static int wave6_vpu_enc_s_fmt_out(struct file *file, void *fh, struct v4l2_format *f)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(file));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(file);
 	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
 	const struct vpu_format *vpu_fmt;
 	int i, ret;
@@ -1401,7 +1412,7 @@ static int wave6_vpu_enc_s_fmt_out(struct file *file, void *fh, struct v4l2_form
 
 static int wave6_vpu_enc_g_fmt_out(struct file *file, void *fh, struct v4l2_format *f)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(file));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(file);
 	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
 	int i;
 
@@ -1428,7 +1439,7 @@ static int wave6_vpu_enc_g_fmt_out(struct file *file, void *fh, struct v4l2_form
 
 static int wave6_vpu_enc_g_selection(struct file *file, void *fh, struct v4l2_selection *s)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(file));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(file);
 
 	dev_dbg(inst->dev->dev, "%s: type %d target %d\n",
 		__func__, s->type, s->target);
@@ -1456,7 +1467,7 @@ static int wave6_vpu_enc_g_selection(struct file *file, void *fh, struct v4l2_se
 
 static int wave6_vpu_enc_s_selection(struct file *file, void *fh, struct v4l2_selection *s)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(file));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(file);
 	u32 max_crop_w, max_crop_h;
 
 	if (!V4L2_TYPE_IS_OUTPUT(s->type))
@@ -1506,7 +1517,7 @@ static int wave6_vpu_enc_s_selection(struct file *file, void *fh, struct v4l2_se
 
 static int wave6_vpu_enc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *ec)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(file));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(file);
 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
 	int ret;
 
@@ -1543,7 +1554,7 @@ static int wave6_vpu_enc_encoder_cmd(struct file *file, void *fh, struct v4l2_en
 
 static int wave6_vpu_enc_g_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(file));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(file);
 
 	dev_dbg(inst->dev->dev, "%s: type %d\n", __func__, a->type);
 
@@ -1564,7 +1575,7 @@ static int wave6_vpu_enc_g_parm(struct file *file, void *fh, struct v4l2_streamp
 
 static int wave6_vpu_enc_s_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(file));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(file);
 
 	dev_dbg(inst->dev->dev, "%s: type %d\n", __func__, a->type);
 
@@ -2642,6 +2653,10 @@ static void wave6_vpu_enc_stop_streaming(struct vb2_queue *q)
 		inst->processed_buf_num = 0;
 		inst->error_buf_num = 0;
 		inst->sequence = 0;
+		inst->qp_sum = 0;
+		inst->qp_min = 0;
+		inst->qp_max = 0;
+		inst->total_frame_size = 0;
 		v4l2_m2m_set_src_buffered(inst->v4l2_fh.m2m_ctx, false);
 	} else {
 		inst->eos = false;
@@ -2991,12 +3006,13 @@ free_inst:
 	imx_mur_destroy_node(inst->recorder);
 	mutex_destroy(&inst->queue_lock);
 	kfree(inst);
+
 	return ret;
 }
 
 static int wave6_vpu_enc_release(struct file *filp)
 {
-	struct vpu_instance *inst = wave6_to_vpu_inst(file_to_v4l2_fh(filp));
+	struct vpu_instance *inst = wave6_file_to_vpu_inst(filp);
 
 	dprintk(inst->dev->dev, "[%d] release\n", inst->id);
 	v4l2_m2m_ctx_release(inst->v4l2_fh.m2m_ctx);

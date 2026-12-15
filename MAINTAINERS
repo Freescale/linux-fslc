@@ -13827,7 +13827,7 @@ S:	Maintained
 F:	Documentation/admin-guide/mm/kho.rst
 F:	Documentation/core-api/kho/*
 F:	include/linux/kexec_handover.h
-F:	kernel/kexec_handover*
+F:	kernel/liveupdate/kexec_handover*
 F:	lib/test_kho.c
 F:	tools/testing/selftests/kho/
 
@@ -18706,6 +18706,15 @@ M:	Jagan Teki <jagan@amarulasolutions.com>
 S:	Maintained
 F:	Documentation/devicetree/bindings/regulator/nxp,pf8x00-regulator.yaml
 F:	drivers/regulator/pf8x00-regulator.c
+
+NXP PFCE (PRIME FAST CRYPTO ENGINE) DRIVER
+M:	Pankaj Gupta <pankaj.gupta@nxp.com>
+L:	linux-crypto@vger.kernel.org
+L:	imx@lists.linux.dev
+S:	Maintained
+F:	Documentation/devicetree/bindings/crypto/nxp,pfce-crypto.yaml
+F:	drivers/crypto/pfce/
+F:	drivers/firmware/imx/pfce_msg.*
 
 NXP PTN5150A CC LOGIC AND EXTCON DRIVER
 M:	Krzysztof Kozlowski <krzk@kernel.org>

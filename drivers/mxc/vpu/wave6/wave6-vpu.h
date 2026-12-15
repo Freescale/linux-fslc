@@ -61,9 +61,14 @@ struct vpu_format {
 	unsigned int flags;
 };
 
-static inline struct vpu_instance *wave6_to_vpu_inst(struct v4l2_fh *vfh)
+static inline struct vpu_instance *wave6_fh_to_vpu_inst(struct v4l2_fh *vfh)
 {
 	return container_of(vfh, struct vpu_instance, v4l2_fh);
+}
+
+static inline struct vpu_instance *wave6_file_to_vpu_inst(struct file *filp)
+{
+	return wave6_fh_to_vpu_inst(file_to_v4l2_fh(filp));
 }
 
 static inline struct vpu_instance *wave6_ctrl_to_vpu_inst(struct v4l2_ctrl *vctrl)
@@ -113,6 +118,7 @@ enum codec_std wave6_to_codec_std(enum vpu_instance_type type, unsigned int v4l2
 const char *wave6_vpu_instance_state_name(u32 state);
 void wave6_vpu_set_instance_state(struct vpu_instance *inst, u32 state);
 u64 wave6_vpu_cycle_to_ns(struct vpu_device *vpu_dev, u64 cycle);
+unsigned long wave6_vpu_get_clk_rate(struct vpu_device *vpu_dev);
 int wave6_vpu_wait_interrupt(struct vpu_instance *inst, unsigned int timeout);
 int  wave6_vpu_dec_register_device(struct vpu_device *dev);
 void wave6_vpu_dec_unregister_device(struct vpu_device *dev);

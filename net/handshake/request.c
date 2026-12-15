@@ -304,7 +304,6 @@ int handshake_req_submit(struct socket *sock, struct handshake_req *req,
 			goto out_err;
 	}
 
-
 	trace_handshake_submit(net, req, req->hr_sk);
 	return 0;
 
@@ -333,7 +332,6 @@ void handshake_complete(struct handshake_req *req, int status,
 
 		trace_handshake_complete(net, req, sk, status);
 		req->hr_proto->hp_done(req, status, info);
-
 
 		fput(file);
 	}
@@ -381,7 +379,6 @@ bool handshake_req_cancel(struct sock *sk)
 
 out_true:
 	trace_handshake_cancel(net, req, sk);
-
 
 	fput(req->hr_file);
 	return true;

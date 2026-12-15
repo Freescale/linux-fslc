@@ -103,8 +103,7 @@ void vsiv4l2_cleanupdaemon(void)
 	int id;
 	void *obj;
 
-	if (mutex_lock_interruptible(&ret_lock))
-		return;
+	mutex_lock(&ret_lock);
 	idr_for_each_entry(cmdarray, obj, id) {
 		if (obj) {
 			idr_remove(cmdarray, id);
@@ -133,12 +132,11 @@ int vsi_clear_daemonmsg(int instid)
 	void *obj;
 	int id;
 
-	if (mutex_lock_interruptible(&cmd_lock))
-		return -EBUSY;
+	mutex_lock(&cmd_lock);
 	idr_for_each_entry(cmdarray, obj, id) {
 		if (obj) {
 			msg = (struct vsi_v4l2_msg *)obj;
-			if (msg->inst_id == instid) {
+			if (CTX_ARRAY_ID(msg->inst_id) == instid) {
 				v4l2_klog(LOGLVL_WARNING, "clear unused cmd %x:%lld:%d", instid, msg->seq_id, msg->cmd_id);
 				idr_remove(cmdarray, id);
 				kfree(obj);
@@ -146,12 +144,11 @@ int vsi_clear_daemonmsg(int instid)
 		}
 	}
 	mutex_unlock(&cmd_lock);
-	if (mutex_lock_interruptible(&ret_lock))
-		return -EBUSY;
+	mutex_lock(&ret_lock);
 	idr_for_each_entry(retarray, obj, id) {
 		if (obj) {
 			msg = (struct vsi_v4l2_msg *)obj;
-			if (msg->inst_id == instid) {
+			if (CTX_ARRAY_ID(msg->inst_id) == instid) {
 				v4l2_klog(LOGLVL_WARNING, "clear unused msg %x:%lld:%d", instid, msg->seq_id, msg->cmd_id);
 				idr_remove(retarray, id);
 				kfree(obj);
@@ -167,8 +164,7 @@ static int getMsg(struct file *fh, char __user *buf, size_t size)
 	int id, offset = 0;
 	struct vsi_v4l2_msg *obj;
 
-	if (mutex_lock_interruptible(&cmd_lock))
-		return -EBUSY;
+	mutex_lock(&cmd_lock);
 	idr_for_each_entry(cmdarray, obj, id) {
 		if (offset >= size)
 			break;
@@ -197,8 +193,7 @@ static int getRet(unsigned long seqid, int *error, s32 *retflag)
 		*error = DAEMON_ERR_DAEMON_MISSING;
 		return 1;
 	}
-	if (mutex_lock_interruptible(&ret_lock))
-		return -EBUSY;
+	mutex_lock(&ret_lock);
 	idr_for_each_entry(retarray, obj, id) {
 		if (obj) {
 			if (obj->seq_id == seqid) {
@@ -235,8 +230,7 @@ static int vsi_v4l2_sendcmd(
 	if (atomic_read(&daemon_fn) <= 0)
 		return DAEMON_ERR_DAEMON_MISSING;
 
-	if (mutex_lock_interruptible(&cmd_lock))
-		return -EBUSY;
+	mutex_lock(&cmd_lock);
 
 	v4l2_klog(LOGLVL_VERBOSE, "%s:%lx:%d:%x", __func__, instid, cmdid, param_type);
 	if (msgsize == 0) {
@@ -278,12 +272,14 @@ static int vsi_v4l2_sendcmd(
 	if (g_seqid >= SEQID_UPLIMT)
 		g_seqid = 1;
 	mutex_unlock(&cmd_lock);
-	wake_up_interruptible_all(&cmd_queue);
+	wake_up_all(&cmd_queue);
 
 	v4l2_klog(LOGLVL_VERBOSE, "%lx:%s:%d", instid, __func__, cmdid);
 	if (cmdid != V4L2_DAEMON_VIDIOC_EXIT) {
-		if (wait_event_interruptible(ret_queue, getRet(mid, &error, retflag) != 0))
-			return -ERESTARTSYS;
+		if (!vsi_wait_event_daemon(ret_queue,
+					   getRet(mid, &error, retflag) != 0,
+					   DAEMON_CMD_INTERVAL))
+			return -ETIMEDOUT;
 	}
 	return error;
 }
@@ -635,10 +631,12 @@ static int invoke_daemonapp(void)
 		if (ret < 0)
 			return ret;
 
-		ret = wait_event_interruptible_timeout(instance_queue,
-				atomic_read(&daemon_fn) > 0, msecs_to_jiffies(10000));
-		if (ret == -ERESTARTSYS || ret == 0)
-			ret = -ERESTARTSYS;
+		if (!vsi_wait_event_freezable_timeout(instance_queue,
+						      atomic_read(&daemon_fn) > 0,
+						      DAEMON_APP_TIMEOUT))
+			ret = -ETIMEDOUT;
+		else
+			ret = 0;
 
 		v4l2_klog(LOGLVL_BRIEF, "invoke daemon=%d\n", ret);
 	} else {
@@ -659,7 +657,9 @@ static void quit_daemonapp(void)
 		return;
 
 	vsiv4l2_execcmd(NULL, V4L2_DAEMON_VIDIOC_EXIT, NULL);
-	wait_event_interruptible(instance_queue, atomic_read(&daemon_fn) <= 0);
+	if (!vsi_wait_event_freezable_timeout(instance_queue,
+					      atomic_read(&daemon_fn) <= 0, DAEMON_APP_TIMEOUT))
+		v4l2_klog(LOGLVL_WARNING, "wait daemon exit timeout\n");
 #endif
 }
 
@@ -669,8 +669,7 @@ int vsi_v4l2_addinstance(pid_t *ppid)
 
 	v4l2_klog(LOGLVL_BRIEF, "%s from inst num %d", __func__, v4l2_fn);
 
-	if (mutex_lock_interruptible(&instance_lock))
-		return -EBUSY;
+	mutex_lock(&instance_lock);
 
 	if (v4l2_fn >= MAX_STREAMS) {
 		v4l2_klog(LOGLVL_WARNING, "opened instances more than max count:%d\n", v4l2_fn);
@@ -695,8 +694,7 @@ int vsi_v4l2_addinstance(pid_t *ppid)
 int vsi_v4l2_quitinstance(void)
 {
 	v4l2_klog(LOGLVL_BRIEF, "%s from instnum %d", __func__, v4l2_fn);
-	if (mutex_lock_interruptible(&instance_lock))
-		return -EBUSY;
+	mutex_lock(&instance_lock);
 	v4l2_fn--;
 	if (v4l2_fn == 0) {
 		struct timespec64 curtime;
@@ -716,12 +714,14 @@ int vsi_v4l2_quitinstance(void)
 
 static ssize_t v4l2_msg_read(struct file *fh, char __user *buf, size_t size, loff_t *offest)
 {
-	int ret, r;
+	long ret;
+	int r = 0;
 
-	ret = wait_event_interruptible_timeout(cmd_queue, ((r = getMsg(fh, buf, size)) != 0), msecs_to_jiffies(100));
-	if (ret == -ERESTARTSYS)
-		return -EIO;
-	else if (ret == 0)
+	ret = wait_event_freezable_timeout(cmd_queue,
+					   (r = getMsg(fh, buf, size)) != 0,
+					   DAEMON_POLL_INTERVAL);
+	/* Report a signal like a poll timeout; the daemon just reads again. */
+	if (ret <= 0)
 		return 0;
 	return r;
 }
@@ -797,10 +797,7 @@ static ssize_t v4l2_msg_write(struct file *fh, const char __user *buf, size_t si
 		kfree(pmsg);
 		return size;
 	}
-	if (mutex_lock_interruptible(&ret_lock)) {
-		kfree(pmsg);
-		return size;
-	}
+	mutex_lock(&ret_lock);
 	ret = idr_alloc(retarray, (void *)pmsg, 1, 0, GFP_KERNEL);
 	mutex_unlock(&ret_lock);
 	if (ret < 0)
@@ -808,7 +805,7 @@ static ssize_t v4l2_msg_write(struct file *fh, const char __user *buf, size_t si
 
 error:
 	if (ret >= 0)
-		wake_up_interruptible_all(&ret_queue);
+		wake_up_all(&ret_queue);
 
 	return size;
 }
@@ -820,7 +817,7 @@ static int v4l2_daemon_open(struct inode *inode,	struct file *filp)
 	if (atomic_read(&daemon_fn) >= 1)
 		return -EBUSY;
 	atomic_inc(&daemon_fn);
-	wake_up_interruptible_all(&instance_queue);
+	wake_up_all(&instance_queue);
 	return 0;
 }
 
@@ -830,8 +827,8 @@ static int v4l2_daemon_release(struct inode *inode, struct file *filp)
 	v4l2_klog(LOGLVL_BRIEF, "%s:%d", __func__, atomic_read(&daemon_fn));
 	if (atomic_read(&daemon_fn) <= 0) {
 		wakeup_ctxqueues();
-		wake_up_interruptible_all(&ret_queue);
-		wake_up_interruptible_all(&instance_queue);
+		wake_up_all(&ret_queue);
+		wake_up_all(&instance_queue);
 	}
 	return 0;
 }

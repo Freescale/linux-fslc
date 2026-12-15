@@ -6,18 +6,27 @@
 #ifndef SE_MU_H
 #define SE_MU_H
 
+#include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/semaphore.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <linux/mailbox_client.h>
 #include <uapi/linux/se_ioctl.h>
 
-#include "se_msg_sqfl_ctrl.h"
 
 #define MAX_FW_LOAD_RETRIES		50
 
 #define RES_STATUS(x)			FIELD_GET(0x000000ff, x)
 #define MAX_DATA_SIZE_PER_USER		(128 * 1024)
 #define MAX_NVM_MSG_LEN			(256)
+/*
+ * Upper bound on a firmware response snapshot taken for recovery. Only the
+ * header and the first data words are parsed, so this does not have to hold
+ * the largest possible reply.
+ */
+#define MAX_LATE_RSP_SZ			(32)
+#define MAX_DEVNAME_SZ			(64)
 #define MESSAGING_VERSION_2		0x2
 #define MESSAGING_VERSION_6		0x6
 #define MESSAGING_VERSION_7		0x7
@@ -36,12 +45,78 @@
 struct se_clbk_handle {
 	struct completion done;
 	bool signal_rcvd;
+	/*
+	 * Set under clbk_rx_lock once a real response has been copied into
+	 * rx_msg, and cleared when a new transaction is armed. Lets
+	 * ele_msg_rcv() tell a genuine response apart from a wakeup that
+	 * delivered no data.
+	 */
+	bool rx_delivered;
 	struct se_if_device_ctx *dev_ctx;
 	u32 rx_msg_sz;
 	/* Assignment of the rx_msg buffer to held till the
 	 * received content as part callback function, is copied.
 	 */
 	struct se_api_msg *rx_msg;
+};
+
+/*
+ * A firmware session whose owner was released where it could not wait for
+ * the interface, queued to be closed by se_deferred_close_work().
+ */
+struct se_deferred_close {
+	struct list_head link;
+	u32 sess_hdl;
+	/* Firmware storage service opened on the session, closed first. */
+	u32 strg_hdl;
+};
+
+/*
+ * State for the circuit breaker and the recovery of what a timed-out
+ * command left behind in firmware. See se_mark_fw_busy() and
+ * se_clear_fw_busy().
+ *
+ * All of it is protected by priv->clbk_rx_lock, which the timeout path and
+ * the mailbox callback already hold where they publish this state. Using
+ * that one lock is what serialises a task giving up on a command against
+ * the interrupt that delivers its response.
+ */
+struct fw_busy_info {
+	/*
+	 * Context whose command timed out, parked so the recovery can tell
+	 * whether a handle was left open and on whose behalf.
+	 */
+	struct se_if_device_ctx *dev_ctx;
+
+	/* Copy of dev_ctx->devname: the context may be freed before this runs. */
+	char devname[MAX_DEVNAME_SZ];
+
+	/*
+	 * The late response, snapshot by the interrupt handler before the
+	 * breaker is closed, so the recovery can parse it in task context.
+	 * Valid only while have_rsp is set.
+	 */
+	u8 late_rsp[MAX_LATE_RSP_SZ];
+	bool have_rsp;
+
+	/*
+	 * The shared buffer of the stranded context, handed over rather than
+	 * freed by the task that gave up: firmware may still be reading the
+	 * input staged in it. Released once the response has arrived, by
+	 * which point firmware is done with it. See cleanup_se_shared_mem().
+	 */
+	void *buf_ptr;
+	dma_addr_t buf_dma_addr;
+
+	/*
+	 * The task running se_clear_fw_busy(), while it is running. It is the
+	 * only caller allowed through an open breaker, so that the close it
+	 * sends reaches firmware while every other command is still refused.
+	 */
+	struct task_struct *recovery_task;
+
+	/* Runs se_clear_fw_busy(), queued when the late response arrives. */
+	struct work_struct work;
 };
 
 struct se_imem_buf {
@@ -79,8 +154,26 @@ struct se_if_device_ctx {
 	struct miscdevice *miscdev;
 	const char *devname;
 	u32 sess_hdl;
+	/*
+	 * Storage handle returned by a successful storage open sent on this
+	 * context. Set and cleared in manage_strg_hdl(). A context holding a
+	 * storage handle is the command receiver, see
+	 * set_dev_ctx_as_command_receiver().
+	 */
+	u32 strg_hdl;
 
 	struct mutex fops_lock;
+
+	/*
+	 * Which class of response deadline applies to commands sent on this
+	 * context: the long one for a user-space context, the settable
+	 * default for the driver's internal context. Set once when the
+	 * context is created, so the in-kernel users of priv_dev_ctx can read
+	 * it without fops_lock. The deadline itself is resolved per wait by
+	 * se_get_rcv_msg_timeout(), so a sysfs write is picked up by the next
+	 * command rather than only by contexts created afterwards.
+	 */
+	bool use_long_rcv_timeout;
 
 	struct se_shared_mem_mgmt_info se_shared_mem_mgmt;
 	struct list_head link;
@@ -149,12 +242,50 @@ struct se_if_priv {
 	 */
 	struct mutex se_if_cmd_lock;
 	/*
+	 * Serialises the command-receiver state across contexts:
+	 * set_dev_ctx_as_command_receiver(), unset_dev_ctx_as_command_receiver()
+	 * and check_cmd_rcvr_status(). The receiver fields themselves are
+	 * also written under clbk_rx_lock, which se_if_rx_callback() takes.
+	 */
+	struct mutex cmd_rcvr_lock;
+	/*
 	 * Circuit breaker: set on timeout, cleared when ELE responds.
 	 * Prevents hammering ELE when it's overloaded (OP-TEE contention).
-	 * Accessed from both process and ISR context → use atomic ops.
+	 * Accessed from both process and ISR context, use atomic ops.
 	 */
 	atomic_t fw_busy;
-	struct se_msg_seq_ctrl se_msg_sq_ctl;
+	/* Woken when the circuit breaker closes. */
+	wait_queue_head_t fw_busy_wq;
+
+	/* What a timed-out command left in firmware, and its recovery. */
+	struct fw_busy_info fw_busy_info;
+	/*
+	 * Reservation for a multi-message flow that must not be
+	 * interleaved with other commands, such as the voltage change.
+	 * msg_excl_owner names the task holding it, published under
+	 * msg_excl_lock and read locklessly by ele_msg_send_rcv().
+	 * msg_excl_flow_lock serialises the flows themselves.
+	 */
+	struct {
+		struct mutex msg_excl_flow_lock;
+		spinlock_t msg_excl_lock;
+		struct task_struct *msg_excl_owner;
+		/* Woken when a reservation is released. */
+		wait_queue_head_t msg_excl_wq;
+	} msg_excl_flow;
+
+	/*
+	 * Sessions left open by a released context that could not close them
+	 * itself, see se_if_fops_close(). work sends the closes.
+	 */
+	struct {
+		/* Protects the fields below; taken from interrupt context. */
+		spinlock_t lock;
+		struct list_head list;
+		struct work_struct work;
+		/* Set once at teardown: no close is queued or sent after it. */
+		bool dying;
+	} deferred_close;
 
 	struct mbox_client se_mb_cl;
 	struct mbox_chan *tx_chan, *rx_chan;
@@ -175,10 +306,14 @@ struct se_if_priv {
 	/*
 	 * Telemetry: track timeout and recovery events.
 	 * timeout_count: incremented each time a command times out
+	 * abandon_count: incremented each time a command is abandoned on a
+	 *                fatal signal, which opens the breaker just as a
+	 *                timeout does but is not a timeout
 	 * recovery_count: incremented each time circuit breaker closes
 	 * Accessed from both process and ISR context → use atomic_t
 	 */
 	atomic_t timeout_count;
+	atomic_t abandon_count;
 	atomic_t recovery_count;
 };
 
@@ -195,4 +330,14 @@ char *get_se_if_name(u8 se_if_id);
 int get_shared_mem_slot(struct se_if_device_ctx *dev_ctx, u32 flags,
 			u32 length, dma_addr_t *ele_dma_addr, void **ptr);
 void se_dev_ctx_shared_mem_cleanup(struct se_if_device_ctx *dev_ctx);
+int se_reserve_msg_if(struct se_if_priv *priv);
+void se_release_msg_if(struct se_if_priv *priv);
+void se_kick_deferred_close(struct se_if_priv *priv);
+int set_dev_ctx_as_command_receiver(struct se_if_device_ctx *dev_ctx);
+void unset_dev_ctx_as_command_receiver(struct se_if_device_ctx *dev_ctx);
+int check_cmd_rcvr_status(struct se_if_device_ctx *dev_ctx);
+void se_mark_fw_busy(struct se_if_priv *priv, struct se_if_device_ctx *dev_ctx);
+void se_snapshot_late_rsp(struct se_if_priv *priv, void *msg, u32 msg_sz);
+void se_queue_fw_busy_recovery(struct se_if_priv *priv);
+u32 se_get_rcv_msg_timeout(struct se_if_device_ctx *dev_ctx);
 #endif

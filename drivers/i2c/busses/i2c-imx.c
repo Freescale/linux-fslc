@@ -2180,6 +2180,7 @@ static int __maybe_unused i2c_imx_suspend_noirq(struct device *dev)
 
 	return 0;
 }
+
 static int __maybe_unused i2c_imx_resume_noirq(struct device *dev)
 {
 	struct imx_i2c_struct *i2c_imx = dev_get_drvdata(dev);

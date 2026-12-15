@@ -410,6 +410,7 @@ static int __init imx_gpcv2_irqchip_init(struct device_node *node,
 	}
 
 	imx_gpcv2_instance = cd;
+
 	if (!err11171)
 		register_syscore(&gpcv2_syscore);
 
