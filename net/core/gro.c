@@ -121,8 +121,6 @@ int skb_gro_receive(struct sk_buff *p, struct sk_buff *skb)
 		if (NAPI_GRO_CB(skb)->proto != IPPROTO_TCP ||
 		    NAPI_GRO_CB(skb)->encap_mark ||
 		    p->encapsulation ||
-		    (p->protocol == htons(ETH_P_IPV6) &&
-		     p->mac_header < sizeof(struct hop_jumbo_hdr)) ||
 		    (p->protocol != htons(ETH_P_IPV6) &&
 		     p->protocol != htons(ETH_P_IP)))
 			return -E2BIG;
@@ -423,7 +421,9 @@ static inline void skb_gro_reset_offset(struct sk_buff *skb, u32 nhoff)
 	NAPI_GRO_CB(skb)->frag0 = NULL;
 	NAPI_GRO_CB(skb)->frag0_len = 0;
 
+	/* Shared fragments must be pulled into the linear head before parsing. */
 	if (!skb_headlen(skb) && pinfo->nr_frags &&
+	    !skb_has_shared_frag(skb) &&
 	    !PageHighMem(skb_frag_page(frag0)) &&
 	    (!NET_IP_ALIGN || !((skb_frag_off(frag0) + nhoff) & 3))) {
 		NAPI_GRO_CB(skb)->frag0 = skb_frag_address(frag0);
@@ -454,12 +454,19 @@ static void gro_pull_from_frag0(struct sk_buff *skb, int grow)
 	}
 }
 
-static void gro_try_pull_from_frag0(struct sk_buff *skb)
+static bool gro_try_pull_from_frag0(struct sk_buff *skb)
 {
 	int grow = skb_gro_offset(skb) - skb_headlen(skb);
 
-	if (grow > 0)
+	if (grow <= 0)
+		return true;
+
+	/* frag0 can only be used if no pull happened. */
+	if (likely(NAPI_GRO_CB(skb)->frag0_len)) {
 		gro_pull_from_frag0(skb, grow);
+		return true;
+	}
+	return pskb_may_pull(skb, skb_gro_offset(skb));
 }
 
 static void gro_flush_oldest(struct napi_struct *napi, struct list_head *head)
@@ -561,13 +568,17 @@ found_ptype:
 	if (NAPI_GRO_CB(skb)->flush)
 		goto normal;
 
+	/* Must be called before setting NAPI_GRO_CB(skb)->{age|last}.
+	 * A held packet must have its headers in the linear part.
+	 */
+	if (unlikely(!gro_try_pull_from_frag0(skb)))
+		goto normal;
+
 	if (unlikely(gro_list->count >= MAX_GRO_SKBS))
 		gro_flush_oldest(napi, &gro_list->list);
 	else
 		gro_list->count++;
 
-	/* Must be called before setting NAPI_GRO_CB(skb)->{age|last} */
-	gro_try_pull_from_frag0(skb);
 	NAPI_GRO_CB(skb)->age = jiffies;
 	NAPI_GRO_CB(skb)->last = skb;
 	if (!skb_is_gso(skb))

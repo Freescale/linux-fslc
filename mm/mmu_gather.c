@@ -48,7 +48,6 @@ static bool tlb_next_batch(struct mmu_gather *tlb)
 	return true;
 }
 
-#ifdef CONFIG_SMP
 static void tlb_flush_rmap_batch(struct mmu_gather_batch *batch, struct vm_area_struct *vma)
 {
 	for (int i = 0; i < batch->nr; i++) {
@@ -81,7 +80,6 @@ void tlb_flush_rmaps(struct mmu_gather *tlb, struct vm_area_struct *vma)
 		tlb_flush_rmap_batch(tlb->active, vma);
 	tlb->delayed_rmap = 0;
 }
-#endif
 
 static void tlb_batch_pages_flush(struct mmu_gather *tlb)
 {
@@ -128,11 +126,13 @@ bool __tlb_remove_page_size(struct mmu_gather *tlb, struct encoded_page *page, i
 #endif
 
 	batch = tlb->active;
-	/*
-	 * Add the page and check if we are full. If so
-	 * force a flush.
-	 */
+	/* Add the page before deciding whether we need to flush. */
 	batch->encoded_pages[batch->nr++] = page;
+	/* Flush pending references well before the refcount can overflow. */
+	if (unlikely((unsigned int)page_count(encoded_page_ptr(page)) >=
+		     FOLIO_REF_COUNT_FLUSH_LIMIT))
+		return true;
+
 	if (batch->nr == batch->max) {
 		if (!tlb_next_batch(tlb))
 			return true;

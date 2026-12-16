@@ -742,6 +742,11 @@ static int ice_xmit_xdp_tx_zc(struct xdp_buff *xdp,
 	tx_desc->cmd_type_offset_bsz |=
 		cpu_to_le64(ICE_TX_DESC_CMD_EOP << ICE_TXD_QW1_CMD_S);
 
+	/* Each frag is now freed via its own Tx buffer. Completing the head
+	 * must not release what is on the pool's frag list at that time.
+	 */
+	xdp_buff_clear_frags_flag(head);
+
 	return ICE_XDP_TX;
 
 busy:
@@ -809,8 +814,10 @@ ice_add_xsk_frag(struct ice_rx_ring *rx_ring, struct xdp_buff *first,
 {
 	struct skb_shared_info *sinfo = xdp_get_shared_info_from_buff(first);
 
-	if (!size)
+	if (unlikely(!size)) {
+		xsk_buff_free(xdp);
 		return 0;
+	}
 
 	if (!xdp_buff_has_frags(first)) {
 		sinfo->nr_frags = 0;
@@ -820,6 +827,7 @@ ice_add_xsk_frag(struct ice_rx_ring *rx_ring, struct xdp_buff *first,
 
 	if (unlikely(sinfo->nr_frags == MAX_SKB_FRAGS)) {
 		xsk_buff_free(first);
+		xsk_buff_free(xdp);
 		return -ENOMEM;
 	}
 
@@ -870,6 +878,7 @@ int ice_clean_rx_irq_zc(struct ice_rx_ring *rx_ring, int budget)
 		u16 stat_err_bits;
 		u16 vlan_tag = 0;
 		u16 rx_ptype;
+		u32 xdp_len;
 
 		rx_desc = ICE_RX_DESC(rx_ring, ntc);
 
@@ -894,18 +903,20 @@ int ice_clean_rx_irq_zc(struct ice_rx_ring *rx_ring, int budget)
 		xsk_buff_set_size(xdp, size);
 		xsk_buff_dma_sync_for_cpu(xdp, xsk_pool);
 
-		if (!first) {
-			first = xdp;
-		} else if (ice_add_xsk_frag(rx_ring, first, xdp, size)) {
-			break;
-		}
-
 		if (++ntc == cnt)
 			ntc = 0;
 
-		if (ice_is_non_eop(rx_ring, rx_desc))
+		if (!first) {
+			first = xdp;
+		} else if (ice_add_xsk_frag(rx_ring, first, xdp, size)) {
+			first = NULL;
+			rx_ring->first_desc = ntc;
+		}
+
+		if (ice_is_non_eop(rx_ring, rx_desc) || unlikely(!first))
 			continue;
 
+		xdp_len = xdp_get_buff_len(first);
 		xdp_res = ice_run_xdp_zc(rx_ring, first, xdp_prog, xdp_ring);
 		if (likely(xdp_res & (ICE_XDP_TX | ICE_XDP_REDIR))) {
 			xdp_xmit |= xdp_res;
@@ -920,7 +931,7 @@ int ice_clean_rx_irq_zc(struct ice_rx_ring *rx_ring, int budget)
 			goto construct_skb;
 		}
 
-		total_rx_bytes += xdp_get_buff_len(first);
+		total_rx_bytes += xdp_len;
 		total_rx_packets++;
 
 		first = NULL;
@@ -1166,6 +1177,9 @@ void ice_xsk_clean_rx_ring(struct ice_rx_ring *rx_ring)
 {
 	u16 ntc = rx_ring->next_to_clean;
 	u16 ntu = rx_ring->next_to_use;
+
+	if (ntc != rx_ring->first_desc)
+		xsk_buff_free(*ice_xdp_buf(rx_ring, rx_ring->first_desc));
 
 	while (ntc != ntu) {
 		struct xdp_buff *xdp = *ice_xdp_buf(rx_ring, ntc);
