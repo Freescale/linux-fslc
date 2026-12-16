@@ -89,6 +89,45 @@ static netdev_tx_t gve_start_xmit(struct sk_buff *skb, struct net_device *dev)
 		return gve_tx_dqo(skb, dev);
 }
 
+static void gve_add_base_stats(struct gve_priv *priv,
+			       struct rtnl_link_stats64 *s)
+{
+	struct rtnl_link_stats64 *base_stats = &priv->base_net_stats;
+
+	s->rx_packets += base_stats->rx_packets;
+	s->rx_bytes += base_stats->rx_bytes;
+	s->tx_packets += base_stats->tx_packets;
+	s->tx_bytes += base_stats->tx_bytes;
+}
+
+static void gve_save_ring_stats(struct gve_priv *priv, int tx_start,
+				int tx_end, bool save_rx)
+{
+	struct rtnl_link_stats64 *base_stats = &priv->base_net_stats;
+	int ring;
+
+	if (priv->tx) {
+		for (ring = tx_start; ring < tx_end; ring++) {
+			struct gve_tx_ring *tx = &priv->tx[ring];
+
+			base_stats->tx_packets += tx->pkt_done;
+			base_stats->tx_bytes += tx->bytes_done;
+			tx->pkt_done = 0;
+			tx->bytes_done = 0;
+		}
+	}
+	if (save_rx && priv->rx) {
+		for (ring = 0; ring < priv->rx_cfg.num_queues; ring++) {
+			struct gve_rx_ring *rx = &priv->rx[ring];
+
+			base_stats->rx_packets += rx->rpackets;
+			base_stats->rx_bytes += rx->rbytes;
+			rx->rpackets = 0;
+			rx->rbytes = 0;
+		}
+	}
+}
+
 static void gve_get_stats(struct net_device *dev, struct rtnl_link_stats64 *s)
 {
 	struct gve_priv *priv = netdev_priv(dev);
@@ -97,6 +136,7 @@ static void gve_get_stats(struct net_device *dev, struct rtnl_link_stats64 *s)
 	int num_tx_queues;
 	int ring;
 
+	spin_lock_bh(&priv->stats_lock);
 	num_tx_queues = gve_num_tx_queues(priv);
 	if (priv->rx) {
 		for (ring = 0; ring < priv->rx_cfg.num_queues; ring++) {
@@ -124,6 +164,8 @@ static void gve_get_stats(struct net_device *dev, struct rtnl_link_stats64 *s)
 			s->tx_bytes += bytes;
 		}
 	}
+	gve_add_base_stats(priv, s);
+	spin_unlock_bh(&priv->stats_lock);
 }
 
 static int gve_alloc_counter_array(struct gve_priv *priv)
@@ -839,13 +881,17 @@ static int gve_alloc_xdp_rings(struct gve_priv *priv)
 
 static int gve_alloc_rings(struct gve_priv *priv)
 {
+	struct gve_tx_ring *tx;
+	struct gve_rx_ring *rx;
 	int err;
 
 	/* Setup tx rings */
-	priv->tx = kvcalloc(priv->tx_cfg.max_queues, sizeof(*priv->tx),
-			    GFP_KERNEL);
-	if (!priv->tx)
+	tx = kvcalloc(priv->tx_cfg.max_queues, sizeof(*priv->tx), GFP_KERNEL);
+	if (!tx)
 		return -ENOMEM;
+	spin_lock_bh(&priv->stats_lock);
+	priv->tx = tx;
+	spin_unlock_bh(&priv->stats_lock);
 
 	if (gve_is_gqi(priv))
 		err = gve_tx_alloc_rings(priv, 0, gve_num_tx_queues(priv));
@@ -855,12 +901,14 @@ static int gve_alloc_rings(struct gve_priv *priv)
 		goto free_tx;
 
 	/* Setup rx rings */
-	priv->rx = kvcalloc(priv->rx_cfg.max_queues, sizeof(*priv->rx),
-			    GFP_KERNEL);
-	if (!priv->rx) {
+	rx = kvcalloc(priv->rx_cfg.max_queues, sizeof(*priv->rx), GFP_KERNEL);
+	if (!rx) {
 		err = -ENOMEM;
 		goto free_tx_queue;
 	}
+	spin_lock_bh(&priv->stats_lock);
+	priv->rx = rx;
+	spin_unlock_bh(&priv->stats_lock);
 
 	if (gve_is_gqi(priv))
 		err = gve_rx_alloc_rings(priv);
@@ -877,13 +925,17 @@ static int gve_alloc_rings(struct gve_priv *priv)
 	return 0;
 
 free_rx:
-	kvfree(priv->rx);
+	spin_lock_bh(&priv->stats_lock);
 	priv->rx = NULL;
+	spin_unlock_bh(&priv->stats_lock);
+	kvfree(rx);
 free_tx_queue:
 	gve_tx_free_rings(priv, 0, gve_num_tx_queues(priv));
 free_tx:
-	kvfree(priv->tx);
+	spin_lock_bh(&priv->stats_lock);
 	priv->tx = NULL;
+	spin_unlock_bh(&priv->stats_lock);
+	kvfree(tx);
 	return err;
 }
 
@@ -951,12 +1003,18 @@ static void gve_free_xdp_rings(struct gve_priv *priv)
 			gve_remove_napi(priv, ntfy_idx);
 		}
 		gve_tx_free_rings(priv, start_id, priv->num_xdp_queues);
+		spin_lock_bh(&priv->stats_lock);
+		gve_save_ring_stats(priv, start_id,
+				    start_id + priv->num_xdp_queues, false);
+		spin_unlock_bh(&priv->stats_lock);
 	}
 }
 
 static void gve_free_rings(struct gve_priv *priv)
 {
 	int num_tx_queues = gve_num_tx_queues(priv);
+	struct gve_tx_ring *tx;
+	struct gve_rx_ring *rx;
 	int ntfy_idx;
 	int i;
 
@@ -966,8 +1024,12 @@ static void gve_free_rings(struct gve_priv *priv)
 			gve_remove_napi(priv, ntfy_idx);
 		}
 		gve_tx_free_rings(priv, 0, num_tx_queues);
-		kvfree(priv->tx);
+		tx = priv->tx;
+		spin_lock_bh(&priv->stats_lock);
+		gve_save_ring_stats(priv, 0, num_tx_queues, false);
 		priv->tx = NULL;
+		spin_unlock_bh(&priv->stats_lock);
+		kvfree(tx);
 	}
 	if (priv->rx) {
 		for (i = 0; i < priv->rx_cfg.num_queues; i++) {
@@ -975,8 +1037,12 @@ static void gve_free_rings(struct gve_priv *priv)
 			gve_remove_napi(priv, ntfy_idx);
 		}
 		gve_rx_free_rings(priv);
-		kvfree(priv->rx);
+		rx = priv->rx;
+		spin_lock_bh(&priv->stats_lock);
+		gve_save_ring_stats(priv, 0, 0, true);
 		priv->rx = NULL;
+		spin_unlock_bh(&priv->stats_lock);
+		kvfree(rx);
 	}
 }
 
@@ -1278,6 +1344,34 @@ static void gve_drain_page_cache(struct gve_priv *priv)
 		page_frag_cache_drain(&priv->rx[i].page_cache);
 }
 
+static void gve_handle_link_status(struct gve_priv *priv, bool link_status)
+{
+	ASSERT_RTNL();
+
+	if (!gve_get_napi_enabled(priv))
+		return;
+
+	if (link_status == netif_carrier_ok(priv->dev))
+		return;
+
+	if (link_status) {
+		netdev_info(priv->dev, "Device link is up.\n");
+		netif_carrier_on(priv->dev);
+	} else {
+		netdev_info(priv->dev, "Device link is down.\n");
+		netif_carrier_off(priv->dev);
+	}
+}
+
+static void gve_turnup_and_check_status(struct gve_priv *priv)
+{
+	u32 status;
+
+	gve_turnup(priv);
+	status = ioread32be(&priv->reg_bar0->device_status);
+	gve_handle_link_status(priv, GVE_DEVICE_STATUS_LINK_STATUS_MASK & status);
+}
+
 static int gve_open(struct net_device *dev)
 {
 	struct gve_priv *priv = netdev_priv(dev);
@@ -1328,7 +1422,7 @@ static int gve_open(struct net_device *dev)
 			  round_jiffies(jiffies +
 				msecs_to_jiffies(priv->stats_report_timer_period)));
 
-	gve_turnup(priv);
+	gve_turnup_and_check_status(priv);
 	queue_work(priv->gve_wq, &priv->service_task);
 	priv->interface_up_cnt++;
 	return 0;
@@ -1443,23 +1537,6 @@ free_xdp_qpls:
 err:
 	priv->num_xdp_queues = 0;
 	return err;
-}
-
-static void gve_handle_link_status(struct gve_priv *priv, bool link_status)
-{
-	if (!gve_get_napi_enabled(priv))
-		return;
-
-	if (link_status == netif_carrier_ok(priv->dev))
-		return;
-
-	if (link_status) {
-		netdev_info(priv->dev, "Device link is up.\n");
-		netif_carrier_on(priv->dev);
-	} else {
-		netdev_info(priv->dev, "Device link is down.\n");
-		netif_carrier_off(priv->dev);
-	}
 }
 
 static int gve_set_xdp(struct gve_priv *priv, struct bpf_prog *prog,
@@ -1939,6 +2016,7 @@ void gve_handle_report_stats(struct gve_priv *priv)
 	if (!gve_get_report_stats(priv))
 		return;
 
+	spin_lock_bh(&priv->stats_lock);
 	be64_add_cpu(&priv->stats_report->written_count, 1);
 	/* tx stats */
 	if (priv->tx) {
@@ -2003,6 +2081,7 @@ void gve_handle_report_stats(struct gve_priv *priv)
 			};
 		}
 	}
+	spin_unlock_bh(&priv->stats_lock);
 }
 
 /* Handle NIC status register changes, reset requests and report stats */
@@ -2015,7 +2094,14 @@ static void gve_service_task(struct work_struct *work)
 	gve_handle_status(priv, status);
 
 	gve_handle_reset(priv);
+
+	/* Serialize with the synchronous link status updates, which all run
+	 * under rtnl_lock.
+	 */
+	rtnl_lock();
+	status = ioread32be(&priv->reg_bar0->device_status);
 	gve_handle_link_status(priv, GVE_DEVICE_STATUS_LINK_STATUS_MASK & status);
+	rtnl_unlock();
 }
 
 static void gve_set_netdev_xdp_features(struct gve_priv *priv)
@@ -2309,6 +2395,7 @@ static int gve_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	}
 	INIT_WORK(&priv->service_task, gve_service_task);
 	INIT_WORK(&priv->stats_report_task, gve_stats_report_task);
+	spin_lock_init(&priv->stats_lock);
 	priv->tx_cfg.max_queues = max_tx_queues;
 	priv->rx_cfg.max_queues = max_rx_queues;
 

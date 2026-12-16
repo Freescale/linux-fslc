@@ -44,8 +44,13 @@ static void memfd_tag_pins(struct xa_state *xas)
 		    PageTransHuge(page) && !PageHuge(page))
 			cache_count = HPAGE_PMD_NR;
 
+		/*
+		 * Use the precise pincount where available to avoid racy
+		 * refcount comparisons.
+		 */
 		if (!xa_is_value(page) &&
-		    page_count(page) - total_mapcount(page) != cache_count)
+		    ((PageCompound(page) && page_maybe_dma_pinned(page)) ||
+		     page_count(page) - total_mapcount(page) != cache_count))
 			xas_set_mark(xas, MEMFD_TAG_PINNED);
 		if (cache_count != 1)
 			xas_set(xas, page->index + cache_count);
@@ -103,8 +108,9 @@ static int memfd_wait_for_pins(struct address_space *mapping)
 			    PageTransHuge(page) && !PageHuge(page))
 				cache_count = HPAGE_PMD_NR;
 
-			if (!xa_is_value(page) && cache_count !=
-			    page_count(page) - total_mapcount(page)) {
+			if (!xa_is_value(page) &&
+			    ((PageCompound(page) && page_maybe_dma_pinned(page)) ||
+			     page_count(page) - total_mapcount(page) != cache_count)) {
 				/*
 				 * On the last scan, we clean up all those tags
 				 * we inserted; but make a note that we still
@@ -366,6 +372,8 @@ SYSCALL_DEFINE2(memfd_create,
 		goto err_fd;
 	}
 	file->f_mode |= FMODE_LSEEK | FMODE_PREAD | FMODE_PWRITE;
+	/* a regular file like any other: POSIX.1-2008/SUSv4 Section XSI 2.9.7 */
+	file->f_mode |= FMODE_ATOMIC_POS;
 	file->f_flags |= O_LARGEFILE;
 
 	if (flags & MFD_NOEXEC_SEAL) {
