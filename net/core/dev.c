@@ -1182,6 +1182,7 @@ void netdev_copy_name(struct net_device *dev, char *name)
 		strscpy(name, dev->name, IFNAMSIZ);
 	} while (read_seqretry(&netdev_rename_lock, seq));
 }
+EXPORT_SYMBOL_GPL(netdev_copy_name);
 
 /**
  *	netdev_get_name - get a netdevice name, knowing its ifindex.
@@ -4938,6 +4939,8 @@ int __dev_direct_xmit(struct sk_buff *skb, u16 queue_id)
 	if (unlikely(!netif_running(dev) ||
 		     !netif_carrier_ok(dev)))
 		goto drop;
+
+	skb_reset_mac_header(skb);
 
 	skb = validate_xmit_skb_list(skb, dev, &again);
 	if (skb != orig_skb)
